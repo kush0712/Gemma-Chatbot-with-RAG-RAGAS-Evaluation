@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from rag_pipeline import ingest_document, retrieve, list_documents, delete_document
+from rag_pipeline import ingest_document, retrieve, retrieve_raw, list_documents, delete_document
 from gemma_client import query_gemma
 from evaluator import run_full_evaluation
 
@@ -336,6 +336,48 @@ async def get_documents():
         logger.exception("Error listing documents")
         raise HTTPException(status_code=500, detail=str(e))
     return {"documents": docs, "total": len(docs)}
+
+
+@app.get("/debug/query", summary="Raw Pinecone query — shows real scores with NO filtering")
+async def debug_query(q: str, doc_filter: str = None):
+    """
+    Diagnostic endpoint: runs a real embedding + Pinecone query but returns
+    ALL matches with their raw cosine similarity scores BEFORE any threshold
+    filtering is applied.
+
+    Use this to find out what scores your documents are actually producing
+    so you can tune MIN_SIMILARITY_SCORE appropriately.
+
+    Example: GET /debug/query?q=What+are+the+key+terms
+    """
+    if not q or not q.strip():
+        raise HTTPException(status_code=400, detail="Provide a query string with ?q=...")
+    try:
+        raw = retrieve_raw(q.strip(), doc_filter=doc_filter or None)
+    except Exception as e:
+        logger.exception("Debug query error")
+        raise HTTPException(status_code=500, detail=str(e))
+
+    current_threshold = float(os.getenv("MIN_SIMILARITY_SCORE", 0.30))
+    would_pass = [c for c in raw if c["score"] >= current_threshold]
+
+    return {
+        "query": q.strip(),
+        "doc_filter": doc_filter,
+        "current_threshold": current_threshold,
+        "total_raw_matches": len(raw),
+        "matches_passing_threshold": len(would_pass),
+        "raw_matches": [
+            {
+                "score": c["score"],
+                "source": c["source"],
+                "page": c["page"],
+                "text_preview": c["text"][:120] + "…" if len(c["text"]) > 120 else c["text"],
+                "passes_threshold": c["score"] >= current_threshold,
+            }
+            for c in sorted(raw, key=lambda x: x["score"], reverse=True)
+        ],
+    }
 
 
 @app.delete("/documents/{doc_id}", response_model=DeleteResponse, summary="Delete a document")

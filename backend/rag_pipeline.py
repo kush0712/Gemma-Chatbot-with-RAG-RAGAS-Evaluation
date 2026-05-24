@@ -36,10 +36,12 @@ CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
 
 # Similarity scoring configurations
-# 0.45 is more appropriate for legal docs with nv-embedqa-e5-v5 (was 0.60 which
-# was too strict and caused valid chunks to be filtered out post-upload)
-MIN_SIMILARITY_SCORE      = float(os.getenv("MIN_SIMILARITY_SCORE", 0.45))
-RELATIVE_THRESHOLD_FACTOR = float(os.getenv("RELATIVE_THRESHOLD_FACTOR", 0.88))
+# 0.30 is a safe absolute noise floor — scores below this are clearly off-topic.
+# The old 0.60 default (and even 0.45) were too strict for legal documents with
+# nv-embedqa-e5-v5 which produces cosine similarities in the 0.30–0.65 range.
+# The relative threshold (RELATIVE_THRESHOLD_FACTOR) has been removed — it was
+# double-filtering and silently discarding all valid chunks.
+MIN_SIMILARITY_SCORE = float(os.getenv("MIN_SIMILARITY_SCORE", 0.30))
 
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
 # nv-embedqa-e5-v5 produces 1024-dimensional vectors
@@ -335,15 +337,9 @@ def _delete_by_prefix(index, doc_id: str) -> int:
 
 # ── Retrieval ─────────────────────────────────────────────────────────────────
 
-def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -> list[dict]:
-    """
-    Semantic similarity search against Pinecone.
-    doc_filter: optional filename to restrict search to one document.
-    Returns list of {text, source, page, score}.
-    """
+def _run_pinecone_query(query: str, doc_filter: Optional[str], top_k: int) -> list[dict]:
+    """Raw Pinecone query — returns ALL matches with scores, no filtering."""
     index = _get_index()
-
-    # Embed the query with input_type="query" (required by nv-embedqa-e5-v5)
     query_vector = _get_embeddings([query], input_type="query")[0]
 
     pinecone_filter = None
@@ -360,25 +356,49 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
     chunks = []
     for hit in results.matches:
         meta  = hit.metadata or {}
-        score = round(hit.score, 4)   # Pinecone cosine similarity: 0.0–1.0
+        score = round(hit.score, 4)
         chunks.append({
             "text":   meta.get("text", ""),
             "source": meta.get("filename", "unknown"),
             "page":   meta.get("page", 0),
             "score":  score,
         })
+    return chunks
 
-    # 1. Absolute safety floor (discard completely irrelevant chunks)
-    chunks = [c for c in chunks if c["score"] >= MIN_SIMILARITY_SCORE]
 
-    # 2. Relative dynamic thresholding
-    if chunks:
-        chunks = sorted(chunks, key=lambda x: x["score"], reverse=True)
-        top_score       = chunks[0]["score"]
-        relative_cutoff = top_score * RELATIVE_THRESHOLD_FACTOR
-        chunks = [c for c in chunks if c["score"] >= relative_cutoff]
+def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -> list[dict]:
+    """
+    Semantic similarity search against Pinecone.
+    doc_filter: optional filename to restrict search to one document.
+    Returns list of {text, source, page, score}.
+    """
+    raw_chunks = _run_pinecone_query(query, doc_filter, top_k)
+
+    # Log every raw score so we can see exactly what Pinecone returns
+    if raw_chunks:
+        score_summary = ", ".join(
+            f"{c['source']}[p{c['page']}]={c['score']}" for c in raw_chunks
+        )
+        logger.info("RAW Pinecone scores (before filter, threshold=%.2f): %s",
+                    MIN_SIMILARITY_SCORE, score_summary)
+    else:
+        logger.warning("Pinecone returned ZERO matches for query: %r (doc_filter=%r)",
+                       query[:80], doc_filter)
+
+    # Single absolute floor — removes clearly off-topic noise.
+    # Relative threshold removed: it was double-filtering and silently dropping
+    # all valid chunks when scores are in the 0.30–0.55 range.
+    chunks = [c for c in raw_chunks if c["score"] >= MIN_SIMILARITY_SCORE]
+
+    logger.info("After filter (threshold=%.2f): %d/%d chunks kept",
+                MIN_SIMILARITY_SCORE, len(chunks), len(raw_chunks))
 
     return chunks
+
+
+def retrieve_raw(query: str, doc_filter: Optional[str] = None, top_k: int = 10) -> list[dict]:
+    """Return ALL Pinecone matches with no score filtering — for diagnostics."""
+    return _run_pinecone_query(query, doc_filter, top_k)
 
 
 # ── Document management ───────────────────────────────────────────────────────
