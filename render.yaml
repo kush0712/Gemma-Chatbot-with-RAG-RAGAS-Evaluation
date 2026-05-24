@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: barpal-ai
+    env: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    plan: starter # Starter plan is highly recommended due to sentence-transformers RAM requirements
+    envVars:
+      - key: NVIDIA_API_KEY
+        sync: false # You will enter your NVIDIA API key in the Render dashboard
+      - key: CHROMA_DB_PATH
+        value: /data/chroma_db
+      - key: PYTHON_VERSION
+        value: "3.10.12"
+    disk:
+      name: chroma-storage
+      mountPath: /data
+      sizeGB: 1

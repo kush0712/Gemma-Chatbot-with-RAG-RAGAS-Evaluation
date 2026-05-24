@@ -1,178 +1,126 @@
-# BarPal.ai — Legal Document Q&A for Startups & SMEs
+# BarPal.ai — Enterprise-Grade Legal RAG System
 
-> Private, AI-powered legal document analysis powered by **Gemma 4 (31B)** + **RAG**.  
-> All documents stay on your machine. Only the top-K retrieved excerpts are sent to the model API.
+BarPal.ai is a highly performant, privacy-first Retrieval-Augmented Generation (RAG) system designed to help startups and SMEs analyze legal documents (NDAs, contracts, bylaws). 
 
----
-
-## Features
-
-- **Drag-and-drop upload** — PDF and DOCX (NDAs, contracts, bylaws, term sheets)
-- **Local RAG pipeline** — `all-MiniLM-L6-v2` embeddings + ChromaDB vector store (fully offline)
-- **Gemma 4 31B answers** — grounded in your documents, with source citations and page numbers
-- **Risk flagging** — automatically highlights high-risk clauses (non-competes, IP assignment, unlimited liability)
-- **Document library** — manage, filter, and delete documents from the sidebar
-- **Per-document Q&A** — ask questions scoped to one specific contract
-- **RAGAS evaluation** — built-in LLM-as-judge scoring (Faithfulness, Answer Relevance, Context Precision)
+Moving beyond a basic AI wrapper, this project demonstrates technical rigor through a **fully local embedding and retrieval pipeline**, seamless integration with **Gemma 4 (31B)** via the NVIDIA Inference API, and a robust **LLM-as-judge evaluation framework** inspired by RAGAS.
 
 ---
 
-## Architecture
+## ✨ Core Capabilities
 
-```
-Browser (HTML / CSS / JS)
-        │
-        ▼
-FastAPI Backend (Python)          ← main.py
-        │
-  ┌─────┴──────────┐
-  │   RAG Pipeline │             ← rag_pipeline.py
-  │                │
-  │  pdfplumber    │  ← parse PDF pages
-  │  python-docx   │  ← parse DOCX paragraphs
-  │  Custom Chunker│  ← recursive split (800 chars, 100 overlap)
-  │  MiniLM-L6-v2  │  ← embed locally (sentence-transformers, 384-dim)
-  │  ChromaDB      │  ← store & retrieve vectors (HNSW, cosine, local disk)
-  └─────┬──────────┘
-        │  top-K chunks (default: 5, min score: 0.25)
-        ▼
-  NVIDIA Inference API            ← gemma_client.py
-  Model: google/gemma-4-31b-it
-  Endpoint: integrate.api.nvidia.com
-  Mode: SSE streaming + thinking enabled
-        │
-        ▼ (evaluation only)
-  RAGAS-style LLM-as-judge        ← evaluator.py
-  3 metrics run concurrently via asyncio.gather
-  Overall = harmonic mean
+- **Privacy-First Retrieval**: Document embeddings (`all-MiniLM-L6-v2`) and vector storage (`ChromaDB`) run 100% locally. Only the top-K highly relevant text snippets are sent to the LLM.
+- **Advanced Ingestion**: Parses PDFs (`pdfplumber`) and DOCX files (`python-docx`). Uses recursive character text splitting (800 char size, 100 char overlap) to preserve semantic clause boundaries.
+- **Gemma 4 Powered Analysis**: Leverages Google's state-of-the-art `gemma-4-31b-it` model with "thinking mode" enabled for sophisticated legal reasoning, risk flagging, and contract summarization.
+- **RAGAS Evaluation Framework**: Built-in concurrent evaluation pipeline measuring *Faithfulness*, *Answer Relevance*, and *Context Precision* using LLM-as-a-judge techniques.
+- **Modern Architecture**: FastAPI backend coupled with a vanilla, zero-dependency HTML/JS/CSS frontend built to enterprise design standards. Server-Sent Events (SSE) provide real-time streaming of LLM responses.
+
+---
+
+## 🏗️ Technical Architecture
+
+```text
+┌─────────────────┐       REST / SSE        ┌────────────────────────────────┐
+│                 │ ◄─────────────────────► │           FastAPI Backend      │
+│  Vanilla JS UI  │                         │                                │
+│ (app.js, CSS)   │  ┌───────────────┐      │ ┌────────────────────────────┐ │
+│                 ├──► File Upload   ├──────┼─► PDF/DOCX Parsing           │ │
+└─────────────────┘  └───────────────┘      │ │ Recursive Chunking         │ │
+                                            │ └──────────────┬─────────────┘ │
+                                            │                ▼               │
+┌─────────────────┐       Retrieve          │ ┌────────────────────────────┐ │
+│ ChromaDB (Local)│ ◄───────────────────────┼─┤ all-MiniLM-L6-v2 Embedding │ │
+└───────┬─────────┘                         │ └────────────────────────────┘ │
+        │ Top-K Chunks                      │                                │
+        ▼                                   │ ┌────────────────────────────┐ │
+┌─────────────────┐       System Prompt +   │ │ Gemma 4 (31B) API Client   │ │
+│ NVIDIA API      │ ◄─────Context + Query───┼─┤ (SSE Stream Parsing)       │ │
+└─────────────────┘                         │ └────────────────────────────┘ │
+                                            └────────────────┬───────────────┘
+                                                             ▼
+                                            ┌────────────────────────────────┐
+                                            │   RAGAS Evaluator (LLM Judge)  │
+                                            │   (Faithfulness, Relevance,    │
+                                            │    Context Precision)          │
+                                            └────────────────────────────────┘
 ```
 
+## 🛠️ Key Engineering Decisions
+
+1. **Local Vector Store over Cloud**: Utilizing a local ChromaDB instance ensures that sensitive legal documents are never uploaded to a third-party vector database.
+2. **Recursive Text Splitting**: Legal documents rely heavily on paragraph structure. The chunking strategy attempts to split on `\n\n`, then `\n`, then `. ` to avoid severing legal clauses mid-sentence.
+3. **LLM-as-a-Judge (RAGAS)**: Evaluating RAG systems is notoriously difficult. By implementing a RAGAS-style evaluation module, the system quantitatively measures its own hallucinations and retrieval accuracy. The harmonic mean is used to heavily penalize the overall score if any single metric (e.g., Faithfulness) drops.
+4. **SSE Streaming**: Ensures a highly responsive user experience by parsing Server-Sent Events and stripping out the `<think>` reasoning blocks natively before rendering the final text.
+
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
-### 1. Get an NVIDIA API key
+### 1. Prerequisites
+- Python 3.10+
+- An NVIDIA Inference API key (Sign up at [build.nvidia.com](https://build.nvidia.com))
 
-Sign up at [build.nvidia.com](https://build.nvidia.com) and generate a free API key (`nvapi-...`).
-
-### 2. Configure environment
+### 2. Environment Setup
+Clone the repository and set up your backend environment:
 
 ```bash
 cd "legal llm/backend"
-cp .env.example .env
-# Open .env and set:  NVIDIA_API_KEY=nvapi-<your-key-here>
-```
-
-### 3. Create a virtual environment and install dependencies
-
-```bash
 python3 -m venv venv
-source venv/bin/activate          # macOS / Linux
-# venv\Scripts\activate           # Windows
-
+source venv/bin/activate          # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-> **Note:** First run downloads the `all-MiniLM-L6-v2` embedding model (~90 MB). One-time download, runs fully locally after that.
+Create your environment file:
+```bash
+cp .env.example .env
+```
+Edit `.env` and add your NVIDIA API key:
+```env
+NVIDIA_API_KEY=nvapi-<your-api-key>
+```
+*(Note: The first run will automatically download the `all-MiniLM-L6-v2` embedding model (~90 MB) for local use).*
 
-### 4. Start the server
-
+### 3. Start the Server
 ```bash
 python main.py
-# → Server running at http://localhost:8000
 ```
-
-### 5. Open the app
-
-Go to **http://localhost:8000** — the FastAPI server serves the frontend automatically.  
-Interactive API docs: **http://localhost:8000/docs**
+The FastAPI server will start on `http://localhost:8000` and automatically serve the frontend UI. 
 
 ---
 
-## Usage
+## 💻 Usage Guide
 
-1. **Upload** a legal document (PDF or DOCX) via drag-and-drop or the Browse button
-2. **Wait** for indexing — you'll see chunk count in the toast notification
-3. **Ask** a plain-English question, e.g.:
-   - *"What is the non-compete duration and geographic scope?"*
-   - *"Who owns the IP created during employment?"*
-   - *"What are the termination conditions and notice periods?"*
-4. **Review** the answer with source citations (filename + page number)
-5. **Filter** by document using the dropdown to query a specific contract
-6. **Evaluate** pipeline quality using the RAGAS tab — runs Faithfulness, Answer Relevance, and Context Precision in parallel
+1. **Access the UI**: Navigate to `http://localhost:8000` in your browser.
+2. **Upload Documents**: Drag and drop your legal PDFs or DOCX files into the sidebar. The system will extract, chunk, embed, and index them locally.
+3. **Query**: Ask domain-specific questions such as:
+   - *"What are the intellectual property assignment clauses?"*
+   - *"Is there a non-compete? If so, what is the geographic scope and duration?"*
+   - *"Under what conditions can this contract be terminated?"*
+4. **Evaluate (RAGAS)**: Switch to the **Evaluate** tab, enter a question, and let Gemma 4 objectively score the RAG pipeline's Faithfulness, Answer Relevance, and Context Precision.
 
 ---
 
-## Environment Variables
+## 🔌 API Reference
 
-| Variable | Default | Description |
-|---|---|---|
-| `NVIDIA_API_KEY` | — | **Required.** Your NVIDIA Inference API key (`nvapi-...`) |
-| `GEMMA_MODEL` | `google/gemma-4-31b-it` | Model ID (e.g. `google/gemma-4-27b-it` for smaller) |
-| `NVIDIA_INVOKE_URL` | `https://integrate.api.nvidia.com/v1/chat/completions` | Inference endpoint |
-| `CHROMA_DB_PATH` | `./chroma_db` | Local directory where ChromaDB persists vectors |
-| `CHUNK_SIZE` | `800` | Characters per chunk |
-| `CHUNK_OVERLAP` | `100` | Overlap between consecutive chunks |
-| `TOP_K_RESULTS` | `5` | Number of passages retrieved per query |
+The backend exposes a clean RESTful API (documented interactively at `http://localhost:8000/docs`).
 
----
-
-## API Endpoints
-
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/health` | Server health check |
-| `POST` | `/upload` | Upload and ingest a PDF or DOCX file |
-| `POST` | `/query` | Ask a question; returns answer + source citations |
-| `POST` | `/evaluate` | Run full RAGAS evaluation on a question |
-| `GET` | `/documents` | List all indexed documents |
-| `DELETE` | `/documents/{doc_id}` | Remove a document and all its indexed chunks |
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/upload` | Parses, chunks, embeds, and indexes a PDF/DOCX file. |
+| `POST` | `/query` | Performs vector search and streams the LLM response via Gemma 4. |
+| `POST` | `/evaluate` | Concurrently runs 3 LLM-as-judge evaluations on a query. |
+| `GET`  | `/documents` | Lists all indexed documents in the local ChromaDB. |
+| `DELETE`| `/documents/{id}` | Deletes a document and its vectors from the database. |
 
 ---
 
-## RAGAS Evaluation
+## ⚖️ RAGAS Evaluation Deep Dive
 
-The `/evaluate` endpoint runs three LLM-as-judge metrics concurrently using Gemma 4 as the judge:
+The `/evaluate` endpoint leverages `asyncio.gather` to concurrently run three prompts against Gemma 4 acting as an impartial judge with temperature `0.0`:
 
-| Metric | What it measures |
-|---|---|
-| **Faithfulness** | Does the answer contain only information from the retrieved passages? (hallucination check) |
-| **Answer Relevance** | Does the answer directly address the question asked? |
-| **Context Precision** | Were the retrieved document passages actually relevant to the question? |
-
-**Overall score** = harmonic mean of all three. This penalises any single weak dimension — a pipeline that retrieves perfectly but hallucinates still scores low.
+1. **Faithfulness**: *Checks for Hallucinations.* Does the final answer contain information NOT present in the retrieved chunks? 
+2. **Answer Relevance**: *Checks for Evasion.* Does the answer directly address the user's prompt without going off-topic?
+3. **Context Precision**: *Checks Retrieval Quality.* What fraction of the retrieved ChromaDB chunks were actually useful in formulating the answer?
 
 ---
 
-## Project Structure
-
-```
-legal llm/
-├── backend/
-│   ├── main.py           # FastAPI app — REST endpoints
-│   ├── rag_pipeline.py   # PDF/DOCX ingestion, chunking, ChromaDB retrieval
-│   ├── gemma_client.py   # NVIDIA API wrapper, SSE stream parser
-│   ├── evaluator.py      # RAGAS-style LLM-as-judge evaluation
-│   ├── requirements.txt
-│   ├── .env.example
-│   └── chroma_db/        # Local vector store (auto-created)
-└── frontend/
-    ├── index.html
-    ├── style.css
-    └── app.js
-```
-
----
-
-## Privacy & Security
-
-- **Documents never leave your machine** — only the top-K retrieved text snippets are sent to the NVIDIA API
-- **Local embeddings** — `all-MiniLM-L6-v2` runs entirely on your hardware
-- **ChromaDB** stores vectors locally in `./chroma_db/` — nothing is uploaded to a cloud database
-- **Secrets** are managed via `.env` — never committed to version control (`.env` is gitignored)
-
----
-
-## Disclaimer
-
-BarPal.ai provides information only, not legal advice. Always consult a qualified attorney for legal decisions.
+*Disclaimer: BarPal.ai is designed as a technical demonstration of advanced RAG concepts and is not a substitute for professional legal counsel. Always consult a qualified attorney for legal decisions.*
