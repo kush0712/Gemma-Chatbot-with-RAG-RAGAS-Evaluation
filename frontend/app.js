@@ -356,21 +356,45 @@ async function handleFileUpload(file) {
   progressText.textContent = `Uploading ${file.name}…`;
   animateProgress(0, 30, 800);
 
-  const formData = new FormData();
+  // Proactively wake up the server before uploading (Render free-tier cold-start mitigation)
+  try { await fetch(`${API}/health`); } catch (_) { /* ignore — we'll retry in the loop */ }
+
+  let formData = new FormData();
   formData.append('file', file);
 
   let jobId;
-  try {
-    // Step 1 — POST the file (returns instantly with a job_id)
-    const res = await fetch(`${API}/upload`, { method: 'POST', body: formData });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Upload failed');
-    jobId = data.job_id;
-  } catch (err) {
+  // Step 1 — POST the file with automatic retry (handles Render cold-start "load failed")
+  const MAX_UPLOAD_RETRIES = 4;
+  let lastUploadError = null;
+  for (let attempt = 1; attempt <= MAX_UPLOAD_RETRIES; attempt++) {
+    try {
+      if (attempt > 1) {
+        const backoffMs = Math.pow(2, attempt - 1) * 1000; // 2s, 4s, 8s
+        progressText.textContent = `Retrying upload… (attempt ${attempt}/${MAX_UPLOAD_RETRIES})`;
+        await delay(backoffMs);
+        // Re-build FormData — the original is consumed after the first attempt
+        formData = new FormData();
+        formData.append('file', file);
+      }
+      const res = await fetch(`${API}/upload`, { method: 'POST', body: formData });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Upload failed');
+      jobId = data.job_id;
+      lastUploadError = null;
+      break; // Success — exit retry loop
+    } catch (err) {
+      lastUploadError = err;
+      if (attempt < MAX_UPLOAD_RETRIES) {
+        // Warm-up ping before retrying so the server is ready
+        try { await fetch(`${API}/health`); } catch (_) { /* ignore */ }
+      }
+    }
+  }
+  if (lastUploadError) {
     uploadProgress.classList.remove('show');
     progressBar.style.width = '0%';
     fileInput.value = '';
-    showToast(err.message || 'Upload failed. Please try again.', 'error');
+    showToast(lastUploadError.message || 'Upload failed after multiple attempts. Please try again.', 'error');
     return;
   }
 

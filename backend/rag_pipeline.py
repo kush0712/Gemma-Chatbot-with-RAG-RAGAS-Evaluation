@@ -9,6 +9,7 @@ Pinecone Serverless free tier (https://app.pinecone.io):
 """
 
 import os
+import time
 import hashlib
 import logging
 from pathlib import Path
@@ -35,7 +36,9 @@ CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
 
 # Similarity scoring configurations
-MIN_SIMILARITY_SCORE      = float(os.getenv("MIN_SIMILARITY_SCORE", 0.60))
+# 0.45 is more appropriate for legal docs with nv-embedqa-e5-v5 (was 0.60 which
+# was too strict and caused valid chunks to be filtered out post-upload)
+MIN_SIMILARITY_SCORE      = float(os.getenv("MIN_SIMILARITY_SCORE", 0.45))
 RELATIVE_THRESHOLD_FACTOR = float(os.getenv("RELATIVE_THRESHOLD_FACTOR", 0.88))
 
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
@@ -248,6 +251,12 @@ def ingest_document(file_path: str, filename: str) -> dict:
         index.upsert(vectors=records)
         total_upserted += len(records)
 
+    # ── Wait for Pinecone eventual consistency ────────────────────────────────
+    # Pinecone serverless has a propagation delay after upsert — vectors are not
+    # immediately queryable. Poll until the index reports the expected vector count
+    # (or give up after 30 s to avoid blocking forever).
+    _wait_for_pinecone_ready(index, doc_id, total_upserted)
+
     logger.info("Ingested '%s': %d pages, %d chunks", filename, len(pages), total_upserted)
     return {
         "doc_id":   doc_id,
@@ -255,6 +264,49 @@ def ingest_document(file_path: str, filename: str) -> dict:
         "pages":    len(pages),
         "chunks":   total_upserted,
     }
+
+
+def _wait_for_pinecone_ready(index, doc_id: str, expected_chunks: int, timeout: int = 30):
+    """
+    Poll Pinecone until the just-upserted vectors for `doc_id` are actually
+    visible (fetch-able), or until `timeout` seconds have elapsed.
+
+    Why fetch() instead of describe_index_stats():
+      - describe_index_stats() is also eventually consistent and returns a Pinecone
+        object (not a plain dict), making .get() unreliable.
+      - More importantly, it reports global totals — if other docs are already
+        indexed, the count is non-zero immediately, giving a false "ready" signal.
+      - fetch() on a known ID from THIS document directly proves the specific
+        vectors written are visible to the query plane.
+    """
+    # Build a probe vector ID: the very first chunk of this document
+    probe_id = f"{doc_id}_p1_c0"
+    deadline = time.time() + timeout
+
+    # Short initial sleep — Pinecone typically propagates within 3–8 s
+    time.sleep(3)
+
+    while time.time() < deadline:
+        try:
+            result = index.fetch(ids=[probe_id])
+            # result.vectors is a dict; non-empty means our vector is queryable
+            if probe_id in result.vectors:
+                logger.info(
+                    "Pinecone ready: probe vector '%s' confirmed visible "
+                    "(doc '%s', %d total chunks upserted)",
+                    probe_id, doc_id, expected_chunks,
+                )
+                return
+        except Exception as e:
+            logger.warning("Pinecone readiness probe failed (will retry): %s", e)
+        time.sleep(2)
+
+    logger.warning(
+        "Pinecone consistency wait timed out after %ds for doc '%s' — "
+        "queries may return empty results briefly. "
+        "Consider increasing MIN_SIMILARITY_SCORE wait or re-uploading.",
+        timeout, doc_id,
+    )
 
 
 def _delete_by_prefix(index, doc_id: str) -> int:
