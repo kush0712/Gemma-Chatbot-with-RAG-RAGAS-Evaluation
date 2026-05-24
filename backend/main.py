@@ -4,6 +4,12 @@ FastAPI application — exposes REST endpoints consumed by the frontend.
 """
 
 import os
+
+# Disable ChromaDB telemetry before any chromadb imports to avoid
+# posthog "capture() takes 1 positional argument but 3 were given" errors.
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+os.environ.setdefault("CHROMA_TELEMETRY", "False")
+
 import uuid
 import logging
 import tempfile
