@@ -4,20 +4,25 @@ FastAPI application — exposes REST endpoints consumed by the frontend.
 """
 
 import os
+import uuid
 import logging
 import tempfile
 from pathlib import Path
+from typing import Optional
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Form
+from fastapi import FastAPI, File, UploadFile, HTTPException, Form, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from typing import Optional
 
 from rag_pipeline import ingest_document, retrieve, list_documents, delete_document
 from gemma_client import query_gemma
 from evaluator import run_full_evaluation
+
+# ── In-memory job store ───────────────────────────────────────────────────────
+# Stores upload job status: {job_id: {"status": str, "result": dict|None, "error": str|None}}
+_upload_jobs: dict = {}
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -79,10 +84,40 @@ async def health():
     return {"status": "ok", "service": "BarPal.ai Legal Document Q&A"}
 
 
+def _ingest_in_background(job_id: str, tmp_path: str, filename: str, ext: str):
+    """Runs in a background thread — safe to be slow; not bound by HTTP timeout."""
+    try:
+        _upload_jobs[job_id]["status"] = "processing"
+        stats = ingest_document(tmp_path, filename)
+        _upload_jobs[job_id] = {
+            "status":   "done",
+            "result":   {
+                "success":  True,
+                "filename": stats["filename"],
+                "doc_id":   stats["doc_id"],
+                "pages":    stats["pages"],
+                "chunks":   stats["chunks"],
+                "message":  f"Successfully indexed {stats['chunks']} chunks from {stats['pages']} pages.",
+            },
+            "error": None,
+        }
+        logger.info("Background ingestion complete for job %s (%s)", job_id, filename)
+    except ValueError as e:
+        _upload_jobs[job_id] = {"status": "error", "result": None, "error": str(e)}
+    except Exception as e:
+        logger.exception("Background ingestion error for job %s", job_id)
+        _upload_jobs[job_id] = {"status": "error", "result": None, "error": f"Ingestion failed: {str(e)}"}
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
 @app.post("/upload", summary="Upload a legal document (PDF or DOCX)")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     """
-    Upload and ingest a PDF or DOCX file into the RAG vector store.
+    Accept a PDF / DOCX file, save it to a temp file, then hand off to a
+    background task for embedding + ChromaDB ingestion.
+    Returns a job_id immediately so the client can poll /upload/status/{job_id}.
+    This avoids Render's (and most proxies') 30-second HTTP timeout.
     """
     filename = file.filename or "document"
     ext = Path(filename).suffix.lower()
@@ -92,29 +127,36 @@ async def upload_document(file: UploadFile = File(...)):
             detail=f"Unsupported file type '{ext}'. Only PDF and DOCX are supported."
         )
 
-    # Save to a temp file then ingest
+    # Read file bytes and save to a temp file the background task can access
+    content = await file.read()
     with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-        content = await file.read()
         tmp.write(content)
         tmp_path = tmp.name
 
-    try:
-        stats = ingest_document(tmp_path, filename)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        logger.exception("Error ingesting document: %s", filename)
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
-    finally:
-        Path(tmp_path).unlink(missing_ok=True)
+    job_id = str(uuid.uuid4())
+    _upload_jobs[job_id] = {"status": "queued", "result": None, "error": None}
 
+    # Schedule heavy work in a background thread (non-blocking for HTTP)
+    background_tasks.add_task(_ingest_in_background, job_id, tmp_path, filename, ext)
+
+    logger.info("Upload job %s queued for %s", job_id, filename)
+    return {"job_id": job_id, "filename": filename, "status": "queued"}
+
+
+@app.get("/upload/status/{job_id}", summary="Poll the status of an upload/ingestion job")
+async def upload_status(job_id: str):
+    """
+    Returns the current status of a background ingestion job.
+    Possible statuses: queued | processing | done | error
+    """
+    job = _upload_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
     return {
-        "success":  True,
-        "filename": stats["filename"],
-        "doc_id":   stats["doc_id"],
-        "pages":    stats["pages"],
-        "chunks":   stats["chunks"],
-        "message":  f"Successfully indexed {stats['chunks']} chunks from {stats['pages']} pages.",
+        "job_id": job_id,
+        "status": job["status"],
+        "result": job.get("result"),
+        "error":  job.get("error"),
     }
 
 

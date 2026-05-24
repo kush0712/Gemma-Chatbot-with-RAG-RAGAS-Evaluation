@@ -301,7 +301,7 @@ function scoreColor(score) {
 
 
 // ════════════════════════════════════════════════════════════════════════════
-// FILE UPLOAD
+// FILE UPLOAD  (non-blocking: POST → job_id, then poll /upload/status)
 // ════════════════════════════════════════════════════════════════════════════
 async function handleFileUpload(file) {
   const allowed = ['.pdf', '.docx', '.doc'];
@@ -311,35 +311,91 @@ async function handleFileUpload(file) {
     return;
   }
 
-  // Show progress
+  // Show progress bar immediately
   uploadProgress.classList.add('show');
   progressBar.style.width = '0%';
   progressText.textContent = `Uploading ${file.name}…`;
-  animateProgress(0, 40, 600);
+  animateProgress(0, 30, 800);
 
   const formData = new FormData();
   formData.append('file', file);
 
+  let jobId;
   try {
-    animateProgress(40, 75, 800);
+    // Step 1 — POST the file (returns instantly with a job_id)
     const res = await fetch(`${API}/upload`, { method: 'POST', body: formData });
     const data = await res.json();
-
     if (!res.ok) throw new Error(data.detail || 'Upload failed');
-
-    animateProgress(75, 100, 400);
-    await delay(500);
-
+    jobId = data.job_id;
+  } catch (err) {
     uploadProgress.classList.remove('show');
     progressBar.style.width = '0%';
     fileInput.value = '';
-
-    showToast(`✓ ${data.filename} — ${data.chunks} chunks indexed from ${data.pages} pages`, 'success', 4000);
-    await fetchDocuments();
-
-  } catch (err) {
-    uploadProgress.classList.remove('show');
     showToast(err.message || 'Upload failed. Please try again.', 'error');
+    return;
+  }
+
+  // Step 2 — Poll /upload/status/{job_id} until done or error
+  animateProgress(30, 85, 2000);
+  progressText.textContent = `Processing ${file.name}… (embedding & indexing)`;
+
+  const POLL_INTERVAL_MS = 2500;
+  const MAX_WAIT_MS      = 5 * 60 * 1000; // 5-minute safety cap
+  const started          = Date.now();
+
+  while (true) {
+    await delay(POLL_INTERVAL_MS);
+
+    let statusData;
+    try {
+      const statusRes = await fetch(`${API}/upload/status/${jobId}`);
+      statusData = await statusRes.json();
+      if (!statusRes.ok) throw new Error(statusData.detail || 'Status check failed');
+    } catch (err) {
+      // Transient network error — keep retrying until cap
+      if (Date.now() - started > MAX_WAIT_MS) {
+        uploadProgress.classList.remove('show');
+        progressBar.style.width = '0%';
+        fileInput.value = '';
+        showToast('Timed out waiting for indexing to finish. Please try again.', 'error', 6000);
+        return;
+      }
+      continue;
+    }
+
+    if (statusData.status === 'done') {
+      const result = statusData.result;
+      animateProgress(85, 100, 400);
+      await delay(500);
+      uploadProgress.classList.remove('show');
+      progressBar.style.width = '0%';
+      fileInput.value = '';
+      showToast(`✓ ${result.filename} — ${result.chunks} chunks indexed from ${result.pages} pages`, 'success', 4000);
+      await fetchDocuments();
+      return;
+    }
+
+    if (statusData.status === 'error') {
+      uploadProgress.classList.remove('show');
+      progressBar.style.width = '0%';
+      fileInput.value = '';
+      showToast(statusData.error || 'Ingestion failed. Please try again.', 'error', 6000);
+      return;
+    }
+
+    // Still queued / processing — keep waiting, safety cap
+    if (Date.now() - started > MAX_WAIT_MS) {
+      uploadProgress.classList.remove('show');
+      progressBar.style.width = '0%';
+      fileInput.value = '';
+      showToast('Indexing is taking too long. Check server logs.', 'error', 6000);
+      return;
+    }
+
+    // Nudge the progress bar to look alive
+    const elapsed    = Date.now() - started;
+    const nudgePct   = Math.min(85, 30 + (elapsed / MAX_WAIT_MS) * 55);
+    progressBar.style.width = nudgePct + '%';
   }
 }
 
