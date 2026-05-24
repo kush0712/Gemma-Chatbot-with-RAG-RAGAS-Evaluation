@@ -1,15 +1,14 @@
 """
 rag_pipeline.py
 Handles document ingestion (PDF / DOCX) and semantic retrieval using
-NVIDIA embeddings + Qdrant Cloud vector database.
+NVIDIA embeddings + Pinecone — industry-standard vector database for RAG.
 
-Qdrant Cloud (https://cloud.qdrant.io) provides a FREE 1GB cluster that
-persists across Render restarts/redeploys — no disk needed, no paid tier.
+Pinecone Serverless free tier (https://app.pinecone.io):
+  - 2 GB storage, no expiration, no credit card required.
+  - Data persists across ALL Render restarts and redeploys.
 """
 
 import os
-import re
-import uuid
 import hashlib
 import logging
 from pathlib import Path
@@ -20,27 +19,16 @@ import httpx
 from docx import Document as DocxDocument
 from dotenv import load_dotenv
 
-from qdrant_client import QdrantClient
-from qdrant_client.models import (
-    Distance,
-    VectorParams,
-    PointStruct,
-    Filter,
-    FieldCondition,
-    MatchValue,
-    FilterSelector,
-)
+from pinecone import Pinecone, ServerlessSpec
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
-
-# Qdrant Cloud credentials — set these in your Render dashboard environment vars.
-# Create a free cluster at https://cloud.qdrant.io (no credit card required).
-QDRANT_URL     = os.getenv("QDRANT_URL", "")
-QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
+NVIDIA_API_KEY   = os.getenv("NVIDIA_API_KEY", "")
+PINECONE_API_KEY = os.getenv("PINECONE_API_KEY", "")
+# Index name must be lowercase and use hyphens (no underscores)
+PINECONE_INDEX   = os.getenv("PINECONE_INDEX", "legal-docs")
 
 CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 500))
 CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
@@ -50,10 +38,9 @@ TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
 MIN_SIMILARITY_SCORE      = float(os.getenv("MIN_SIMILARITY_SCORE", 0.60))
 RELATIVE_THRESHOLD_FACTOR = float(os.getenv("RELATIVE_THRESHOLD_FACTOR", 0.88))
 
-COLLECTION_NAME = "legal_docs"
-EMBED_MODEL     = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
 # nv-embedqa-e5-v5 produces 1024-dimensional vectors
-VECTOR_SIZE     = 1024
+VECTOR_SIZE = 1024
 
 
 # ── NVIDIA Embeddings ─────────────────────────────────────────────────────────
@@ -103,40 +90,38 @@ def _get_embeddings(texts: list[str], input_type: str = "passage") -> list[list[
     return [item["embedding"] for item in sorted(res_data["data"], key=lambda x: x["index"])]
 
 
-# ── Qdrant client (singleton) ─────────────────────────────────────────────────
+# ── Pinecone client (singleton) ───────────────────────────────────────────────
 
-_qdrant_client: Optional[QdrantClient] = None
+_pc: Optional[Pinecone] = None
+_index = None
 
 
-def _get_client() -> QdrantClient:
-    global _qdrant_client
-    if _qdrant_client is None:
-        if not QDRANT_URL:
+def _get_index():
+    global _pc, _index
+    if _index is None:
+        if not PINECONE_API_KEY:
             raise RuntimeError(
-                "QDRANT_URL is not set. "
-                "Create a free cluster at https://cloud.qdrant.io and add "
-                "QDRANT_URL and QDRANT_API_KEY to your Render environment variables."
+                "PINECONE_API_KEY is not set. "
+                "Create a free account at https://app.pinecone.io and add "
+                "PINECONE_API_KEY to your Render environment variables."
             )
-        _qdrant_client = QdrantClient(
-            url=QDRANT_URL,
-            api_key=QDRANT_API_KEY or None,
-        )
-        # Create the collection if it doesn't already exist
-        existing_names = {c.name for c in _qdrant_client.get_collections().collections}
-        if COLLECTION_NAME not in existing_names:
-            _qdrant_client.create_collection(
-                collection_name=COLLECTION_NAME,
-                vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
+        _pc = Pinecone(api_key=PINECONE_API_KEY)
+
+        # Create index if it doesn't exist yet
+        existing_names = [idx["name"] for idx in _pc.list_indexes()]
+        if PINECONE_INDEX not in existing_names:
+            _pc.create_index(
+                name=PINECONE_INDEX,
+                dimension=VECTOR_SIZE,
+                metric="cosine",
+                spec=ServerlessSpec(cloud="aws", region="us-east-1"),
             )
-            logger.info("Created Qdrant collection '%s'", COLLECTION_NAME)
+            logger.info("Created Pinecone index '%s'", PINECONE_INDEX)
         else:
-            logger.info("Connected to existing Qdrant collection '%s'", COLLECTION_NAME)
-    return _qdrant_client
+            logger.info("Connected to existing Pinecone index '%s'", PINECONE_INDEX)
 
-
-def _str_to_uuid(s: str) -> str:
-    """Convert any string to a deterministic UUID v5 (Qdrant requires UUID or int point IDs)."""
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, s))
+        _index = _pc.Index(PINECONE_INDEX)
+    return _index
 
 
 # ── Text extraction ───────────────────────────────────────────────────────────
@@ -207,23 +192,17 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
 
 def ingest_document(file_path: str, filename: str) -> dict:
     """
-    Extract → chunk → embed → store in Qdrant Cloud.
+    Extract → chunk → embed → store in Pinecone.
     Returns stats dict: {doc_id, filename, pages, chunks}.
-    """
-    client = _get_client()
 
-    # Stable doc_id from filename
+    Vector ID format: "{doc_id}_p{page}_c{chunk_idx}"
+    This deterministic format lets us list/delete by prefix without a separate store.
+    """
+    index = _get_index()
     doc_id = hashlib.md5(filename.encode()).hexdigest()
 
-    # Delete any previous version of this file
-    client.delete(
-        collection_name=COLLECTION_NAME,
-        points_selector=FilterSelector(
-            filter=Filter(
-                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-            )
-        ),
-    )
+    # Delete previous version using prefix-based listing (Pinecone serverless feature)
+    _delete_by_prefix(index, doc_id)
     logger.info("Deleted existing chunks for '%s' (if any)", filename)
 
     pages = _extract_text(file_path)
@@ -231,39 +210,43 @@ def ingest_document(file_path: str, filename: str) -> dict:
         raise ValueError("No extractable text found in document.")
 
     all_chunks   = []
-    all_uuids    = []
-    all_payloads = []
+    all_ids      = []
+    all_metadata = []
 
     for page_data in pages:
         raw_chunks = _chunk_text(page_data["text"])
         for j, chunk in enumerate(raw_chunks):
-            chunk_key = f"{doc_id}_p{page_data['page']}_c{j}"
-            all_uuids.append(_str_to_uuid(chunk_key))
+            # Deterministic, prefix-queryable ID
+            chunk_id = f"{doc_id}_p{page_data['page']}_c{j}"
+            all_ids.append(chunk_id)
             all_chunks.append(chunk)
-            all_payloads.append({
+            all_metadata.append({
                 "doc_id":    doc_id,
                 "filename":  filename,
                 "page":      page_data["page"],
                 "chunk_idx": j,
-                # Text is stored in the payload so retrieval works without a separate store
+                # Store the raw text in metadata — Pinecone doesn't return it otherwise
                 "text":      chunk,
             })
 
-    # Batch embed + upsert — NVIDIA allows max 50 texts per embedding request
-    BATCH = 50
+    # Batch embed + upsert — NVIDIA allows max 50 texts per call
+    EMBED_BATCH = 50
     total_upserted = 0
-    for i in range(0, len(all_chunks), BATCH):
-        batch_texts    = all_chunks[i : i + BATCH]
-        batch_ids      = all_uuids[i : i + BATCH]
-        batch_payloads = all_payloads[i : i + BATCH]
+
+    for i in range(0, len(all_chunks), EMBED_BATCH):
+        batch_texts = all_chunks[i : i + EMBED_BATCH]
+        batch_ids   = all_ids[i : i + EMBED_BATCH]
+        batch_meta  = all_metadata[i : i + EMBED_BATCH]
 
         vectors = _get_embeddings(batch_texts, input_type="passage")
-        points  = [
-            PointStruct(id=pid, vector=vec, payload=pl)
-            for pid, vec, pl in zip(batch_ids, vectors, batch_payloads)
+
+        # Pinecone upsert accepts up to 100 vectors per call
+        records = [
+            {"id": vid, "values": vec, "metadata": meta}
+            for vid, vec, meta in zip(batch_ids, vectors, batch_meta)
         ]
-        client.upsert(collection_name=COLLECTION_NAME, points=points)
-        total_upserted += len(points)
+        index.upsert(vectors=records)
+        total_upserted += len(records)
 
     logger.info("Ingested '%s': %d pages, %d chunks", filename, len(pages), total_upserted)
     return {
@@ -274,52 +257,72 @@ def ingest_document(file_path: str, filename: str) -> dict:
     }
 
 
+def _delete_by_prefix(index, doc_id: str) -> int:
+    """
+    Delete all vectors belonging to a document using Pinecone's list-by-prefix.
+    Works on Pinecone Serverless (free tier). Returns number of deleted vectors.
+    """
+    all_ids = []
+    try:
+        for id_batch in index.list(prefix=f"{doc_id}_"):
+            all_ids.extend(id_batch)
+    except Exception:
+        # list() may raise if index is empty — that's fine
+        pass
+
+    if not all_ids:
+        return 0
+
+    # Pinecone delete accepts up to 1000 IDs per call
+    DELETE_BATCH = 1000
+    for i in range(0, len(all_ids), DELETE_BATCH):
+        index.delete(ids=all_ids[i : i + DELETE_BATCH])
+
+    return len(all_ids)
+
+
 # ── Retrieval ─────────────────────────────────────────────────────────────────
 
 def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -> list[dict]:
     """
-    Semantic similarity search against Qdrant Cloud.
+    Semantic similarity search against Pinecone.
     doc_filter: optional filename to restrict search to one document.
     Returns list of {text, source, page, score}.
     """
-    client = _get_client()
+    index = _get_index()
 
     # Embed the query with input_type="query" (required by nv-embedqa-e5-v5)
     query_vector = _get_embeddings([query], input_type="query")[0]
 
-    search_filter = None
+    pinecone_filter = None
     if doc_filter:
-        search_filter = Filter(
-            must=[FieldCondition(key="filename", match=MatchValue(value=doc_filter))]
-        )
+        pinecone_filter = {"filename": {"$eq": doc_filter}}
 
-    results = client.search(
-        collection_name=COLLECTION_NAME,
-        query_vector=query_vector,
-        query_filter=search_filter,
-        limit=top_k,
-        with_payload=True,
+    results = index.query(
+        vector=query_vector,
+        top_k=top_k,
+        include_metadata=True,
+        filter=pinecone_filter,
     )
 
     chunks = []
-    for hit in results:
-        # Qdrant cosine similarity score: 0.0–1.0 (1.0 = identical)
-        score   = round(hit.score, 4)
-        payload = hit.payload or {}
+    for hit in results.matches:
+        meta  = hit.metadata or {}
+        score = round(hit.score, 4)   # Pinecone cosine similarity: 0.0–1.0
         chunks.append({
-            "text":   payload.get("text", ""),
-            "source": payload.get("filename", "unknown"),
-            "page":   payload.get("page", 0),
+            "text":   meta.get("text", ""),
+            "source": meta.get("filename", "unknown"),
+            "page":   meta.get("page", 0),
             "score":  score,
         })
 
-    # 1. Absolute safety floor
+    # 1. Absolute safety floor (discard completely irrelevant chunks)
     chunks = [c for c in chunks if c["score"] >= MIN_SIMILARITY_SCORE]
 
     # 2. Relative dynamic thresholding
     if chunks:
         chunks = sorted(chunks, key=lambda x: x["score"], reverse=True)
-        top_score      = chunks[0]["score"]
+        top_score       = chunks[0]["score"]
         relative_cutoff = top_score * RELATIVE_THRESHOLD_FACTOR
         chunks = [c for c in chunks if c["score"] >= relative_cutoff]
 
@@ -330,48 +333,43 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
 
 def list_documents() -> list[dict]:
     """Return unique documents stored in the vector DB."""
-    client = _get_client()
-
-    # Scroll through all stored points to aggregate document metadata
-    all_points, _ = client.scroll(
-        collection_name=COLLECTION_NAME,
-        with_payload=True,
-        limit=10_000,
-    )
+    index = _get_index()
 
     seen: dict = {}
-    for point in all_points:
-        payload  = point.payload or {}
-        doc_id   = payload.get("doc_id")
-        filename = payload.get("filename", "unknown")
-        if doc_id not in seen:
-            seen[doc_id] = {"doc_id": doc_id, "filename": filename, "chunk_count": 0}
-        seen[doc_id]["chunk_count"] += 1
+    try:
+        for id_batch in index.list():
+            for vid in id_batch:
+                # ID format: "{doc_id}_p{page}_c{chunk_idx}"
+                # Extract doc_id as everything before the first "_p"
+                separator = "_p"
+                if separator in vid:
+                    doc_id = vid[: vid.index(separator)]
+                else:
+                    doc_id = vid
+
+                if doc_id not in seen:
+                    # Fetch one vector from this doc to get its filename
+                    fetch_result = index.fetch(ids=[vid])
+                    vec_data = fetch_result.vectors.get(vid)
+                    filename = (
+                        vec_data.metadata.get("filename", "unknown")
+                        if vec_data and vec_data.metadata
+                        else "unknown"
+                    )
+                    seen[doc_id] = {
+                        "doc_id":      doc_id,
+                        "filename":    filename,
+                        "chunk_count": 0,
+                    }
+                seen[doc_id]["chunk_count"] += 1
+    except Exception:
+        # index.list() raises if the index is empty — return empty list
+        pass
 
     return list(seen.values())
 
 
 def delete_document(doc_id: str) -> int:
     """Remove all chunks for a document. Returns number of chunks deleted."""
-    client = _get_client()
-
-    # Count matching chunks first so we can return the deleted count
-    count_before = client.count(
-        collection_name=COLLECTION_NAME,
-        count_filter=Filter(
-            must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-        ),
-    ).count
-
-    if count_before == 0:
-        return 0
-
-    client.delete(
-        collection_name=COLLECTION_NAME,
-        points_selector=FilterSelector(
-            filter=Filter(
-                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-            )
-        ),
-    )
-    return count_before
+    index = _get_index()
+    return _delete_by_prefix(index, doc_id)

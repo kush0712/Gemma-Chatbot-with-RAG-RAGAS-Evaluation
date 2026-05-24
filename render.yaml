@@ -9,12 +9,13 @@ services:
     envVars:
       - key: NVIDIA_API_KEY
         sync: false  # Enter your NVIDIA API key in the Render dashboard
-      # ── Qdrant Cloud (free persistent vector database) ─────────────────────
-      # Create a free cluster at https://cloud.qdrant.io (no credit card needed)
-      # Then paste the cluster URL and API key into the Render dashboard.
-      - key: QDRANT_URL
-        sync: false  # e.g. https://xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.us-east4-0.gcp.cloud.qdrant.io:6333
-      - key: QDRANT_API_KEY
-        sync: false  # The API key from your Qdrant Cloud cluster dashboard
+      # ── Pinecone (free persistent vector database) ─────────────────────────
+      # Create a free account at https://app.pinecone.io (no credit card needed)
+      # Copy your API key from the Pinecone dashboard → API Keys tab.
+      - key: PINECONE_API_KEY
+        sync: false
+      # The index name — must be lowercase, hyphens allowed (default: legal-docs)
+      - key: PINECONE_INDEX
+        value: legal-docs
       - key: PYTHON_VERSION
         value: "3.10.12"
