@@ -41,23 +41,36 @@ class NVIDIAEmbeddingFunction(EmbeddingFunction):
         if not self.api_key:
             raise ValueError("NVIDIA_API_KEY is not set. Please add it to backend/.env")
 
+        # NVIDIA nv-embedqa-e5-v5 allows max 50 texts per request and ~512 tokens each.
+        # Truncate any chunk that's too long (2 000 chars ≈ 400 tokens — safely under limit).
+        MAX_CHARS = 2000
+        safe_input = [t[:MAX_CHARS] if len(t) > MAX_CHARS else t for t in input]
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        
+
         payload = {
             "model": self.model_name,
-            "input": input,
+            "input": safe_input,
             "input_type": "passage",
             "encoding_format": "float"
         }
 
         with httpx.Client(timeout=60.0) as client:
             response = client.post(self.api_url, headers=headers, json=payload)
-            response.raise_for_status()
+            if not response.is_success:
+                # Expose the actual NVIDIA error body before ChromaDB can swallow it
+                try:
+                    err_detail = response.json()
+                except Exception:
+                    err_detail = response.text
+                raise RuntimeError(
+                    f"NVIDIA Embeddings API error {response.status_code}: {err_detail}"
+                )
             res_data = response.json()
-            
+
         sorted_data = sorted(res_data["data"], key=lambda x: x["index"])
         return [item["embedding"] for item in sorted_data]
 
@@ -187,8 +200,8 @@ def ingest_document(file_path: str, filename: str) -> dict:
                 "chunk_idx": j,
             })
 
-    # Batch upsert (ChromaDB handles embedding internally via the embed function)
-    BATCH = 100
+    # Batch upsert — NVIDIA allows max 50 texts per embedding request
+    BATCH = 50
     for i in range(0, len(all_chunks), BATCH):
         collection.upsert(
             ids=all_ids[i:i+BATCH],
