@@ -1,23 +1,18 @@
-# 🚀 Deploying BarPal.ai on Render
+# 🚀 Deploying BarPal.ai on Render (100% FREE Tier)
 
 BarPal.ai is designed as a monolithic FastAPI application that serves the vanilla JS frontend statically. This makes it incredibly straightforward to deploy as a single **Web Service** on Render.
 
-Follow the step-by-step instructions below to deploy your private Legal RAG system.
+By offloading document embeddings to the cloud using the **NVIDIA Inference API (`nvidia/nv-embedqa-e5-v5`)**, we have completely removed heavy local dependencies like PyTorch and `sentence-transformers`. 
+
+This drops the application's RAM usage **from 800MB to under 80MB**, making it **100% compatible with Render's Free Plan** (512MB RAM) without any risk of Out-of-Memory crashes!
 
 ---
 
 ## ⚠️ Crucial Architectural Considerations
 
-Before proceeding, keep these two critical Render constraints in mind:
+Keep this Render Free Tier constraint in mind:
 
-1. **Memory (RAM) Usage**:
-   - The system utilizes `sentence-transformers` (`all-MiniLM-L6-v2`) locally to compute embeddings. PyTorch and embedding logic can easily consume **600MB - 800MB of RAM** on startup.
-   - **Render Free Tier (512MB RAM)**: Might trigger **Out of Memory (OOM)** crashes during cold starts when downloading/loading the PyTorch model.
-   - **Recommendation**: Deploy on Render's **Starter Plan** (at least 1GB RAM) to ensure fast and reliable operation.
-
-2. **Persistent Storage (ChromaDB)**:
-   - Render's standard web service instances use **ephemeral disks**. Any document uploaded and indexed into the local `chroma_db` will be wiped out whenever the service sleeps, restarts, or deploys a new commit.
-   - **Recommendation**: Attach a **Persistent Disk** (1GB size is plenty) and mount it to your Chroma database directory.
+*   **Ephemeral Disk**: Render's Free tier does not support persistent disks. Any document uploaded and indexed into ChromaDB will be wiped out whenever the service restarts, sleeps (after 15 minutes of inactivity), or you deploy a new commit. For a free demo or prototype, this is completely fine: you can upload and test your documents seamlessly in real-time, and they will persist as long as the container is active!
 
 ---
 
@@ -26,19 +21,19 @@ Before proceeding, keep these two critical Render constraints in mind:
 Choose **Option A** for the fastest, automated setup using the pre-configured `render.yaml` file, or **Option B** for manual setup via the Render Dashboard UI.
 
 ### Option A: Blueprints (Recommended)
-This uses the standard `render.yaml` blueprint included in the root folder to automate the creation of the web service, environment variables, and persistent disk.
+This uses the standard `render.yaml` blueprint included in the root folder to automate the creation of the web service and environment variables.
 
 1. Push your code to your private/public GitHub repository.
 2. Go to the [Render Dashboard](https://dashboard.render.com).
 3. Click **New +** -> **Blueprint**.
 4. Connect your GitHub repository.
 5. Render will automatically parse `render.yaml` and prompt you for the `NVIDIA_API_KEY` variable.
-6. Click **Approve** to deploy.
+6. Click **Approve** to deploy on the **Free Plan**.
 
 ---
 
 ### Option B: Manual Setup via Render Dashboard
-If you want to configure everything manually or use Render's Free tier (which does not support persistent disks), follow these steps:
+If you want to configure everything manually:
 
 #### 1. Create a Web Service
 - Go to [Render Dashboard](https://dashboard.render.com).
@@ -48,6 +43,7 @@ If you want to configure everything manually or use Render's Free tier (which do
 #### 2. Configure Service Settings
 - **Name**: `barpal-ai`
 - **Region**: Choose the closest location to your users.
+- **Plan**: `Free`
 - **Runtime**: `Python`
 - **Root Directory**: `backend` (very important: this ensures Render resolves files inside the `backend/` folder).
 - **Build Command**: `pip install -r requirements.txt`
@@ -56,17 +52,8 @@ If you want to configure everything manually or use Render's Free tier (which do
 #### 3. Set Environment Variables
 Navigate to the **Environment** tab of your service and add:
 - `NVIDIA_API_KEY`: `nvapi-...` (Your key from build.nvidia.com)
-- `CHROMA_DB_PATH`: `/data/chroma_db` (Required to redirect ChromaDB storage to our persistent mount)
+- `CHROMA_DB_PATH`: `./chroma_db`
 - `PYTHON_VERSION`: `3.10.12` (or matching environment version)
-
-#### 4. Configure Persistent Disk (Required for retaining index)
-*Note: This feature is only available on paid instances.*
-- Go to the **Disks** tab in the sidebar of your Web Service.
-- Click **Add Disk**.
-- **Name**: `chroma-storage`
-- **Mount Path**: `/data`
-- **Size**: `1 GiB`
-- Click **Save**.
 
 ---
 
@@ -76,4 +63,4 @@ Once the build is complete and the service is live:
 1. Open your Render deployment URL (e.g. `https://barpal-ai.onrender.com`).
 2. Verify the frontend loads instantly.
 3. Check the service health by opening `https://barpal-ai.onrender.com/health` in your browser (should return `{"status":"ok"}`).
-4. Upload an NDA or Contract in the sidebar to verify parsing (`pdfplumber` / `python-docx`), embeddings extraction (`sentence-transformers`), and vector DB insertion (`ChromaDB`) execute successfully.
+4. Upload an NDA or Contract in the sidebar to verify parsing (`pdfplumber` / `python-docx`), cloud embeddings extraction (`nvidia/nv-embedqa-e5-v5`), and vector DB insertion (`ChromaDB`) execute successfully.

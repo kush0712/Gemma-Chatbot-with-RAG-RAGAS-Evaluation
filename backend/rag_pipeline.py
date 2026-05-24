@@ -13,7 +13,8 @@ from typing import Optional
 
 import pdfplumber
 import chromadb
-from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+import httpx
+from chromadb import EmbeddingFunction, Documents, Embeddings
 from docx import Document as DocxDocument
 from dotenv import load_dotenv
 
@@ -21,13 +22,44 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
 CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 800))
 CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 100))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
 
 COLLECTION_NAME = "legal_docs"
-EMBED_MODEL     = "all-MiniLM-L6-v2"  # Fast, 384-dim, runs locally
+EMBED_MODEL     = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
+
+class NVIDIAEmbeddingFunction(EmbeddingFunction):
+    def __init__(self, api_key: str, model_name: str = EMBED_MODEL):
+        self.api_key = api_key
+        self.model_name = model_name
+        self.api_url = "https://integrate.api.nvidia.com/v1/embeddings"
+
+    def __call__(self, input: Documents) -> Embeddings:
+        if not self.api_key:
+            raise ValueError("NVIDIA_API_KEY is not set. Please add it to backend/.env")
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        
+        payload = {
+            "model": self.model_name,
+            "input": input,
+            "input_type": "passage",
+            "encoding_format": "float"
+        }
+
+        with httpx.Client(timeout=60.0) as client:
+            response = client.post(self.api_url, headers=headers, json=payload)
+            response.raise_for_status()
+            res_data = response.json()
+            
+        sorted_data = sorted(res_data["data"], key=lambda x: x["index"])
+        return [item["embedding"] for item in sorted_data]
 
 # ── ChromaDB client (singleton) ──────────────────────────────────────────────
 
@@ -40,7 +72,7 @@ def _get_collection():
     if _collection is None:
         Path(CHROMA_DB_PATH).mkdir(parents=True, exist_ok=True)
         _chroma_client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
-        embed_fn = SentenceTransformerEmbeddingFunction(model_name=EMBED_MODEL)
+        embed_fn = NVIDIAEmbeddingFunction(api_key=NVIDIA_API_KEY, model_name=EMBED_MODEL)
         _collection = _chroma_client.get_or_create_collection(
             name=COLLECTION_NAME,
             embedding_function=embed_fn,
