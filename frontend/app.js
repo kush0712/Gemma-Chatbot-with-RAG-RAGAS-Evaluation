@@ -4,7 +4,7 @@
  * Handles: file upload, document library, chat Q&A, source citations
  */
 
-const API = 'http://localhost:8000';
+const API = window.location.origin;
 
 // ── DOM References ────────────────────────────────────────────────────────────
 const sidebar        = document.getElementById('sidebar');
