@@ -36,13 +36,11 @@ CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 500))
 CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
 
-# Similarity scoring configurations
-# 0.30 is a safe absolute noise floor — scores below this are clearly off-topic.
-# The old 0.60 default (and even 0.45) were too strict for legal documents with
-# nv-embedqa-e5-v5 which produces cosine similarities in the 0.30–0.65 range.
-# The relative threshold (RELATIVE_THRESHOLD_FACTOR) has been removed — it was
-# double-filtering and silently discarding all valid chunks.
-MIN_SIMILARITY_SCORE = float(os.getenv("MIN_SIMILARITY_SCORE", 0.30))
+# Similarity scoring — nv-embedqa-e5-v5 produces cosine scores in 0.20–0.65
+# for legal documents. A floor of 0.20 removes clear noise while keeping all
+# real matches. If ALL results fall below this floor, the retrieval falls back
+# to the top-3 Pinecone matches so the user always gets an answer.
+MIN_SIMILARITY_SCORE = float(os.getenv("MIN_SIMILARITY_SCORE", 0.20))
 
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
 # nv-embedqa-e5-v5 produces 1024-dimensional vectors
@@ -285,20 +283,25 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
 
 async def ingest_document(file_path: str, filename: str) -> dict:
     """
-    Extract → chunk → embed → store in Pinecone.
-    Returns stats dict: {doc_id, filename, pages, chunks}.
+    Extract → chunk → embed (parallel) → upsert → Pinecone consistency wait.
+    All blocking Pinecone I/O runs in a thread-pool executor so the FastAPI
+    event loop stays free for other requests during ingestion.
 
     Vector ID format: "{doc_id}_p{page}_c{chunk_idx}"
     This deterministic format lets us list/delete by prefix without a separate store.
     """
-    index = _get_index()
+    loop = asyncio.get_event_loop()
+
+    # _get_index() does network I/O on first call — run in executor
+    index = await loop.run_in_executor(None, _get_index)
     doc_id = hashlib.md5(filename.encode()).hexdigest()
 
-    # Delete previous version using prefix-based listing (Pinecone serverless feature)
-    _delete_by_prefix(index, doc_id)
+    # Delete previous version (blocking Pinecone call → executor)
+    await loop.run_in_executor(None, _delete_by_prefix, index, doc_id)
     logger.info("Deleted existing chunks for '%s' (if any)", filename)
 
-    pages = _extract_text(file_path)
+    # CPU-bound PDF/DOCX parsing — run in executor to free event loop
+    pages = await loop.run_in_executor(None, _extract_text, file_path)
     if not pages:
         raise ValueError("No extractable text found in document.")
 
@@ -309,7 +312,6 @@ async def ingest_document(file_path: str, filename: str) -> dict:
     for page_data in pages:
         raw_chunks = _chunk_text(page_data["text"])
         for j, chunk in enumerate(raw_chunks):
-            # Deterministic, prefix-queryable ID
             chunk_id = f"{doc_id}_p{page_data['page']}_c{j}"
             all_ids.append(chunk_id)
             all_chunks.append(chunk)
@@ -318,14 +320,13 @@ async def ingest_document(file_path: str, filename: str) -> dict:
                 "filename":  filename,
                 "page":      page_data["page"],
                 "chunk_idx": j,
-                # Store the raw text in metadata — Pinecone doesn't return it otherwise
                 "text":      chunk,
             })
 
-    # ── Parallel embedding — all batches run concurrently (up to 5 at once) ──
+    # ── Parallel embedding ────────────────────────────────────────────────────
     # NVIDIA allows max 50 texts per embed call; Pinecone upsert accepts up to 100.
-    EMBED_BATCH   = 50   # NVIDIA limit
-    UPSERT_BATCH  = 100  # Pinecone limit (double the embed batch → fewer round-trips)
+    EMBED_BATCH  = 50   # NVIDIA hard limit
+    UPSERT_BATCH = 100  # Pinecone recommended batch
     total_upserted = 0
 
     logger.info("Embedding %d chunks in parallel batches of %d …", len(all_chunks), EMBED_BATCH)
@@ -333,20 +334,19 @@ async def ingest_document(file_path: str, filename: str) -> dict:
         all_chunks, input_type="passage", batch_size=EMBED_BATCH, max_concurrent=5
     )
 
-    # Upsert into Pinecone in batches of 100
+    # ── Upsert into Pinecone (blocking → executor) ────────────────────────────
     records_all = [
         {"id": vid, "values": vec, "metadata": meta}
         for vid, vec, meta in zip(all_ids, all_vectors, all_metadata)
     ]
     for i in range(0, len(records_all), UPSERT_BATCH):
-        index.upsert(vectors=records_all[i : i + UPSERT_BATCH])
-        total_upserted += len(records_all[i : i + UPSERT_BATCH])
+        batch = records_all[i : i + UPSERT_BATCH]
+        await loop.run_in_executor(None, lambda b=batch: index.upsert(vectors=b))
+        total_upserted += len(batch)
+        logger.info("Upserted %d / %d vectors", total_upserted, len(records_all))
 
-    # ── Wait for Pinecone eventual consistency ────────────────────────────────
-    # Pinecone serverless has a propagation delay after upsert — vectors are not
-    # immediately queryable. Poll until the index reports the expected vector count
-    # (or give up after 30 s to avoid blocking forever).
-    _wait_for_pinecone_ready(index, doc_id, total_upserted)
+    # ── Wait for Pinecone eventual consistency (fully async) ──────────────────
+    await _wait_for_pinecone_ready(index, doc_id, total_upserted)
 
     logger.info("Ingested '%s': %d pages, %d chunks", filename, len(pages), total_upserted)
     return {
@@ -357,45 +357,36 @@ async def ingest_document(file_path: str, filename: str) -> dict:
     }
 
 
-def _wait_for_pinecone_ready(index, doc_id: str, expected_chunks: int, timeout: int = 30):
+async def _wait_for_pinecone_ready(index, doc_id: str, expected_chunks: int, timeout: int = 30):
     """
-    Poll Pinecone until the just-upserted vectors for `doc_id` are actually
-    visible (fetch-able), or until `timeout` seconds have elapsed.
-
-    Why fetch() instead of describe_index_stats():
-      - describe_index_stats() is also eventually consistent and returns a Pinecone
-        object (not a plain dict), making .get() unreliable.
-      - More importantly, it reports global totals — if other docs are already
-        indexed, the count is non-zero immediately, giving a false "ready" signal.
-      - fetch() on a known ID from THIS document directly proves the specific
-        vectors written are visible to the query plane.
+    Async poll — non-blocking, runs in the event loop.
+    Uses asyncio.sleep (non-blocking) and run_in_executor for the Pinecone fetch.
+    Returns once the first-chunk probe vector is visible, or after `timeout` seconds.
     """
-    # Build a probe vector ID: the very first chunk of this document
     probe_id = f"{doc_id}_p1_c0"
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
+    loop = asyncio.get_event_loop()
 
-    # Reduced initial sleep: 1 s instead of 3 s — Pinecone is often ready sooner.
-    time.sleep(1)
+    await asyncio.sleep(1)  # Non-blocking initial wait
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         try:
-            result = index.fetch(ids=[probe_id])
-            # result.vectors is a dict; non-empty means our vector is queryable
+            result = await loop.run_in_executor(
+                None, lambda: index.fetch(ids=[probe_id])
+            )
             if probe_id in result.vectors:
                 logger.info(
-                    "Pinecone ready: probe vector '%s' confirmed visible "
-                    "(doc '%s', %d total chunks upserted)",
+                    "Pinecone ready: probe '%s' visible (doc '%s', %d chunks upserted)",
                     probe_id, doc_id, expected_chunks,
                 )
                 return
-        except Exception as e:
-            logger.warning("Pinecone readiness probe failed (will retry): %s", e)
-        time.sleep(1)  # Poll every 1 s instead of 2 s for faster detection
+        except Exception as exc:
+            logger.warning("Pinecone readiness probe error (will retry): %s", exc)
+        await asyncio.sleep(1)  # Non-blocking poll interval
 
     logger.warning(
         "Pinecone consistency wait timed out after %ds for doc '%s' — "
-        "queries may return empty results briefly. "
-        "Consider increasing MIN_SIMILARITY_SCORE wait or re-uploading.",
+        "queries may return stale results. Re-upload if needed.",
         timeout, doc_id,
     )
 
@@ -460,28 +451,51 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
     Semantic similarity search against Pinecone.
     doc_filter: optional filename to restrict search to one document.
     Returns list of {text, source, page, score}.
+
+    Fallback guarantee: if the score threshold filters out ALL Pinecone matches
+    (e.g. an edge-case query), return the top-3 results anyway so the LLM always
+    has context to work with. This permanently eliminates spurious 'no content'
+    errors caused by a too-strict threshold.
     """
     raw_chunks = _run_pinecone_query(query, doc_filter, top_k)
 
-    # Log every raw score so we can see exactly what Pinecone returns
-    if raw_chunks:
-        score_summary = ", ".join(
-            f"{c['source']}[p{c['page']}]={c['score']}" for c in raw_chunks
+    if not raw_chunks:
+        # Pinecone returned nothing — index is genuinely empty or filter too narrow
+        logger.warning(
+            "Pinecone returned ZERO matches for query: %r (doc_filter=%r). "
+            "Make sure a document has been uploaded.",
+            query[:80], doc_filter,
         )
-        logger.info("RAW Pinecone scores (before filter, threshold=%.2f): %s",
-                    MIN_SIMILARITY_SCORE, score_summary)
-    else:
-        logger.warning("Pinecone returned ZERO matches for query: %r (doc_filter=%r)",
-                       query[:80], doc_filter)
+        return []
 
-    # Single absolute floor — removes clearly off-topic noise.
-    # Relative threshold removed: it was double-filtering and silently dropping
-    # all valid chunks when scores are in the 0.30–0.55 range.
+    score_summary = ", ".join(
+        f"{c['source']}[p{c['page']}]={c['score']}" for c in raw_chunks
+    )
+    logger.info("RAW Pinecone scores (threshold=%.2f): %s", MIN_SIMILARITY_SCORE, score_summary)
+
+    # Primary filter — remove clear noise
     chunks = [c for c in raw_chunks if c["score"] >= MIN_SIMILARITY_SCORE]
 
-    logger.info("After filter (threshold=%.2f): %d/%d chunks kept",
-                MIN_SIMILARITY_SCORE, len(chunks), len(raw_chunks))
+    # ── Fallback: never return empty when Pinecone has results ───────────────
+    # If every result scored below the threshold, return the top-3 anyway.
+    # The LLM is a better judge of relevance than a hard cosine-score cutoff.
+    if not chunks:
+        fallback_n = min(3, len(raw_chunks))
+        logger.warning(
+            "All %d Pinecone results scored below threshold %.2f — "
+            "falling back to top-%d (scores: %s). "
+            "Lower MIN_SIMILARITY_SCORE in .env if this happens often.",
+            len(raw_chunks), MIN_SIMILARITY_SCORE, fallback_n,
+            ", ".join(f"{c['score']:.3f}" for c in raw_chunks[:fallback_n]),
+        )
+        chunks = raw_chunks[:fallback_n]
 
+    logger.info(
+        "retrieve(): returning %d chunks (threshold=%.2f, fallback=%s)",
+        len(chunks), MIN_SIMILARITY_SCORE, len(chunks) < len(raw_chunks) and all(
+            c["score"] < MIN_SIMILARITY_SCORE for c in chunks
+        ),
+    )
     return chunks
 
 

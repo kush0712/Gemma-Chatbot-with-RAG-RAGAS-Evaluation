@@ -45,14 +45,15 @@ If you want to configure everything manually:
 - **Region**: Choose the closest location to your users.
 - **Plan**: `Free`
 - **Runtime**: `Python`
-- **Root Directory**: `backend` (very important: this ensures Render resolves files inside the `backend/` folder).
-- **Build Command**: `pip install -r requirements.txt`
-- **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+- **Root Directory**: Leave empty (very important: this ensures Render keeps the frontend sibling directory in the deployment container).
+- **Build Command**: `pip install -r backend/requirements.txt`
+- **Start Command**: `cd backend && python -m uvicorn main:app --host 0.0.0.0 --port $PORT`
 
 #### 3. Set Environment Variables
 Navigate to the **Environment** tab of your service and add:
 - `NVIDIA_API_KEY`: `nvapi-...` (Your key from build.nvidia.com)
-- `CHROMA_DB_PATH`: `./chroma_db`
+- `PINECONE_API_KEY`: `pcapi-...` (Your key from app.pinecone.io)
+- `PINECONE_INDEX`: `legal-docs` (lowercase, hyphens allowed)
 - `PYTHON_VERSION`: `3.10.12` (or matching environment version)
 
 ---

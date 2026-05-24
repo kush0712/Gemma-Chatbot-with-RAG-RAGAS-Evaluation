@@ -93,13 +93,15 @@ async def health():
     }
 
 
-def _ingest_in_background(job_id: str, tmp_path: str, filename: str, ext: str):
-    """Runs in a background thread — safe to be slow; not bound by HTTP timeout.
-    ingest_document is now async, so we drive it with asyncio.run() here."""
+async def _ingest_in_background(job_id: str, tmp_path: str, filename: str, ext: str):
+    """
+    Async background task — FastAPI awaits this natively in the event loop.
+    ingest_document is fully async and runs all blocking I/O in thread executors,
+    so this coroutine never blocks the event loop.
+    """
     try:
         _upload_jobs[job_id]["status"] = "processing"
-        import asyncio as _asyncio
-        stats = _asyncio.run(ingest_document(tmp_path, filename))
+        stats = await ingest_document(tmp_path, filename)
         _upload_jobs[job_id] = {
             "status":   "done",
             "result":   {
@@ -125,10 +127,10 @@ def _ingest_in_background(job_id: str, tmp_path: str, filename: str, ext: str):
 @app.post("/upload", summary="Upload a legal document (PDF or DOCX)")
 async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     """
-    Accept a PDF / DOCX file, save it to a temp file, then hand off to a
-    background task for embedding + ChromaDB ingestion.
+    Accept a PDF / DOCX file, save it to a temp file, then run async ingestion
+    as a background task (embedding + Pinecone upsert).
     Returns a job_id immediately so the client can poll /upload/status/{job_id}.
-    This avoids Render's (and most proxies') 30-second HTTP timeout.
+    This avoids Render's 30-second HTTP proxy timeout.
     """
     filename = file.filename or "document"
     ext = Path(filename).suffix.lower()
@@ -360,7 +362,7 @@ async def debug_query(q: str, doc_filter: str = None):
         logger.exception("Debug query error")
         raise HTTPException(status_code=500, detail=str(e))
 
-    current_threshold = float(os.getenv("MIN_SIMILARITY_SCORE", 0.30))
+    current_threshold = float(os.getenv("MIN_SIMILARITY_SCORE", 0.20))
     would_pass = [c for c in raw if c["score"] >= current_threshold]
 
     return {
