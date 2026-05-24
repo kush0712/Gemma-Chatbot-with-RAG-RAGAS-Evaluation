@@ -253,8 +253,19 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
             "score":  score,
         })
 
-    # Filter out very low relevance chunks
+    # 1. Apply absolute safety floor (discard completely irrelevant chunks)
     chunks = [c for c in chunks if c["score"] > 0.25]
+
+    # 2. Apply Relative Dynamic Thresholding
+    if chunks:
+        # ChromaDB query returns them sorted, but we explicitly sort to guarantee descending order
+        chunks = sorted(chunks, key=lambda x: x["score"], reverse=True)
+        top_score = chunks[0]["score"]
+        
+        # Keep other chunks only if they score within 75% of the top-performing chunk
+        relative_cutoff = top_score * 0.75
+        chunks = [c for c in chunks if c["score"] >= relative_cutoff]
+
     return chunks
 
 
