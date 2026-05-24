@@ -5,11 +5,6 @@ FastAPI application — exposes REST endpoints consumed by the frontend.
 
 import os
 
-# Disable ChromaDB telemetry before any chromadb imports to avoid
-# posthog "capture() takes 1 positional argument but 3 were given" errors.
-os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
-os.environ.setdefault("CHROMA_TELEMETRY", "False")
-
 import uuid
 import logging
 import tempfile
@@ -89,7 +84,12 @@ async def serve_frontend():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "BarPal.ai Legal Document Q&A"}
+    from rag_pipeline import CHROMA_DB_PATH
+    return {
+        "status": "ok",
+        "service": "BarPal.ai Legal Document Q&A",
+        "chroma_db_path": CHROMA_DB_PATH,
+    }
 
 
 def _ingest_in_background(job_id: str, tmp_path: str, filename: str, ext: str):

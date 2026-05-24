@@ -6,10 +6,26 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     plan: free
+    # ── Persistent Disk ─────────────────────────────────────────────────────────
+    # CRITICAL: Render's filesystem is ephemeral. Without this disk, every
+    # restart/redeploy wipes the chroma_db folder and all uploaded documents are lost.
+    # This is why you saw "No relevant content found" after deploys.
+    # Free plan supports 1 GB persistent disk.
+    disk:
+      name: chroma-data
+      mountPath: /opt/render/project/src/chroma_data
+      sizeGB: 1
     envVars:
       - key: NVIDIA_API_KEY
-        sync: false # You will enter your NVIDIA API key in the Render dashboard
+        sync: false  # Enter your NVIDIA API key in the Render dashboard
+      # Point ChromaDB at the persistent disk — survives restarts and redeploys
       - key: CHROMA_DB_PATH
-        value: ./chroma_db
+        value: /opt/render/project/src/chroma_data
+      # Render sets this automatically; we also set it explicitly as a fallback
+      - key: RENDER
+        value: "true"
       - key: PYTHON_VERSION
         value: "3.10.12"
+      # Disable ChromaDB telemetry at the OS level as an additional safety net
+      - key: ANONYMIZED_TELEMETRY
+        value: "False"

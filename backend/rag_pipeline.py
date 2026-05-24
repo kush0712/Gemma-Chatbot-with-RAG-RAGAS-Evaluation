@@ -15,6 +15,7 @@ import pdfplumber
 import chromadb
 import httpx
 from chromadb import EmbeddingFunction, Documents, Embeddings
+from chromadb.config import Settings as ChromaSettings
 from docx import Document as DocxDocument
 from dotenv import load_dotenv
 
@@ -23,10 +24,21 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
-CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
+
+# On Render, the local filesystem is ephemeral — everything in the repo directory
+# is wiped on every deploy/restart. Use a Render Persistent Disk mounted at
+# /opt/render/project/src/chroma_data, which survives restarts. The CHROMA_DB_PATH
+# env var in render.yaml should be set to that path.
+# Locally, default to ./chroma_db as before.
+_IS_RENDER = os.getenv("RENDER", "").lower() in ("true", "1", "yes")
+_DEFAULT_CHROMA_PATH = (
+    "/opt/render/project/src/chroma_data" if _IS_RENDER else "./chroma_db"
+)
+CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", _DEFAULT_CHROMA_PATH)
+
 # NVIDIA nv-embedqa-e5-v5 hard limit: 512 tokens per chunk.
 # Legal text has a high token density (~1.1 characters per token in standard formatting),
-# meaning 512 tokens corresponds to roughly 560 characters. 
+# meaning 512 tokens corresponds to roughly 560 characters.
 # We set CHUNK_SIZE to 500 and clamp input at 500 to ensure we NEVER exceed the limit.
 CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 500))
 CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
@@ -92,7 +104,15 @@ def _get_collection():
     global _chroma_client, _collection
     if _collection is None:
         Path(CHROMA_DB_PATH).mkdir(parents=True, exist_ok=True)
-        _chroma_client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
+        # Pass Settings directly — the ONLY guaranteed way to disable telemetry
+        # in chromadb 0.6.x regardless of what env vars are set. This permanently
+        # eliminates the "posthog capture() takes 1 positional argument but 3 were
+        # given" error that appears in Render logs.
+        _chroma_client = chromadb.PersistentClient(
+            path=CHROMA_DB_PATH,
+            settings=ChromaSettings(anonymized_telemetry=False),
+        )
+        logger.info("ChromaDB PersistentClient initialised at: %s", CHROMA_DB_PATH)
         embed_fn = NVIDIAEmbeddingFunction(api_key=NVIDIA_API_KEY, model_name=EMBED_MODEL)
         _collection = _chroma_client.get_or_create_collection(
             name=COLLECTION_NAME,
