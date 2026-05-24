@@ -29,6 +29,8 @@ from evaluator import run_full_evaluation
 # ── In-memory job store ───────────────────────────────────────────────────────
 # Stores upload job status: {job_id: {"status": str, "result": dict|None, "error": str|None}}
 _upload_jobs: dict = {}
+# Stores evaluation job status: {job_id: {"status": str, "result": dict|None, "error": str|None}}
+_eval_jobs: dict = {}
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -217,47 +219,110 @@ async def query_documents(req: QueryRequest):
     )
 
 
+async def _evaluate_in_background(job_id: str, question: str, doc_filter: Optional[str]):
+    """Runs evaluation in the background to prevent HTTP request timeouts on Render."""
+    try:
+        _eval_jobs[job_id]["status"] = "processing"
+
+        # Step 1 — Retrieve
+        try:
+            chunks = retrieve(question, doc_filter=doc_filter)
+        except Exception as e:
+            _eval_jobs[job_id] = {
+                "status": "error",
+                "result": None,
+                "error": f"Retrieval failed: {str(e)}"
+            }
+            return
+
+        if not chunks:
+            _eval_jobs[job_id] = {
+                "status": "error",
+                "result": None,
+                "error": "No relevant content found. Upload documents before evaluating."
+            }
+            return
+
+        # Step 2 — Generate answer via Gemma 4
+        try:
+            answer = await query_gemma(question, chunks)
+        except ValueError as e:
+            _eval_jobs[job_id] = {
+                "status": "error",
+                "result": None,
+                "error": str(e) + " Check backend/.env → NVIDIA_API_KEY"
+            }
+            return
+        except Exception as e:
+            _eval_jobs[job_id] = {
+                "status": "error",
+                "result": None,
+                "error": f"LLM generation failed: {str(e)}"
+            }
+            return
+
+        # Step 3 — Run all 3 RAGAS metrics sequentially (avoids NVIDIA rate limits)
+        try:
+            report = await run_full_evaluation(question, answer, chunks)
+        except Exception as e:
+            logger.exception("Evaluation error in background")
+            _eval_jobs[job_id] = {
+                "status": "error",
+                "result": None,
+                "error": f"Evaluation failed: {str(e)}"
+            }
+            return
+
+        _eval_jobs[job_id] = {
+            "status": "done",
+            "result": report,
+            "error": None
+        }
+        logger.info("Background evaluation complete for job %s", job_id)
+
+    except Exception as e:
+        logger.exception("Unexpected evaluation error for job %s", job_id)
+        _eval_jobs[job_id] = {
+            "status": "error",
+            "result": None,
+            "error": f"Unexpected evaluation error: {str(e)}"
+        }
+
+
 @app.post("/evaluate", summary="RAGAS evaluation — Faithfulness, Answer Relevance, Context Precision")
-async def evaluate_rag(req: QueryRequest):
+async def evaluate_rag(background_tasks: BackgroundTasks, req: QueryRequest):
     """
-    Run the full RAG pipeline for a question, then score the result
-    using three RAGAS-style LLM-as-judge metrics run in parallel:
-      - Faithfulness      : Does the answer hallucinate beyond the retrieved context?
-      - Answer Relevance  : Does the answer directly address the question?
-      - Context Precision : Were the retrieved chunks actually relevant?
-    Overall = harmonic mean of all three (penalises any single weak metric).
+    Queue RAGAS evaluation as a background task to prevent proxy timeouts.
+    Returns a job_id instantly so the client can poll the status.
     """
     if not req.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    # Step 1 — Retrieve
-    try:
-        chunks = retrieve(req.question, doc_filter=req.doc_filter)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Retrieval failed: {str(e)}")
+    job_id = str(uuid.uuid4())
+    _eval_jobs[job_id] = {"status": "queued", "result": None, "error": None}
 
-    if not chunks:
-        raise HTTPException(
-            status_code=422,
-            detail="No relevant content found. Upload documents before evaluating."
-        )
+    # Queue the background evaluation task
+    background_tasks.add_task(_evaluate_in_background, job_id, req.question, req.doc_filter)
 
-    # Step 2 — Generate answer
-    try:
-        answer = await query_gemma(req.question, chunks)
-    except ValueError as e:
-        raise HTTPException(status_code=401, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
+    logger.info("Evaluation job %s queued for question: %s", job_id, req.question[:50])
+    return {"job_id": job_id, "status": "queued"}
 
-    # Step 3 — Run all 3 RAGAS metrics concurrently
-    try:
-        report = await run_full_evaluation(req.question, answer, chunks)
-    except Exception as e:
-        logger.exception("Evaluation error")
-        raise HTTPException(status_code=500, detail=f"Evaluation failed: {str(e)}")
 
-    return report
+@app.get("/evaluate/status/{job_id}", summary="Poll the status of an evaluation job")
+async def evaluate_status(job_id: str):
+    """
+    Returns the current status of a background evaluation job.
+    Possible statuses: queued | processing | done | error
+    """
+    job = _eval_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "result": job.get("result"),
+        "error":  job.get("error"),
+    }
 
 
 @app.get("/documents", summary="List all ingested documents")

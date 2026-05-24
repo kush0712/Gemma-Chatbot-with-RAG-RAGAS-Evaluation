@@ -187,7 +187,9 @@ async function handleEvaluation() {
   evalLoading.classList.remove('hidden');
   evalBtn.disabled = true;
 
+  let jobId;
   try {
+    // Step 1 — POST the evaluation request (returns instantly with a job_id)
     const res = await fetch(`${API}/evaluate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -198,18 +200,55 @@ async function handleEvaluation() {
     });
 
     const data = await res.json();
-    evalLoading.classList.add('hidden');
-
-    if (!res.ok) {
-      showToast(data.detail || 'Evaluation failed.', 'error', 5000);
-      return;
-    }
-
-    renderEvaluationResults(data);
-
+    if (!res.ok) throw new Error(data.detail || 'Evaluation queue failed');
+    jobId = data.job_id;
   } catch (err) {
     evalLoading.classList.add('hidden');
-    showToast('Connection error. Is the server running?', 'error');
+    showToast(err.message || 'Connection error. Is the server running?', 'error');
+    evalBtn.disabled = false;
+    return;
+  }
+
+  // Step 2 — Poll /evaluate/status/{job_id} until done or error
+  const POLL_INTERVAL_MS = 2000;
+  const MAX_WAIT_MS      = 5 * 60 * 1000; // 5-minute safety cap
+  const started          = Date.now();
+
+  try {
+    while (true) {
+      await delay(POLL_INTERVAL_MS);
+
+      let statusRes;
+      let statusData;
+      try {
+        statusRes = await fetch(`${API}/evaluate/status/${jobId}`);
+        statusData = await statusRes.json();
+        if (!statusRes.ok) throw new Error(statusData.detail || 'Status check failed');
+      } catch (err) {
+        if (Date.now() - started > MAX_WAIT_MS) {
+          throw new Error('Evaluation timed out.');
+        }
+        continue; // Retry on transient network errors
+      }
+
+      if (statusData.status === 'done') {
+        evalLoading.classList.add('hidden');
+        renderEvaluationResults(statusData.result);
+        return;
+      }
+
+      if (statusData.status === 'error') {
+        throw new Error(statusData.error || 'Evaluation failed.');
+      }
+
+      // Safety check
+      if (Date.now() - started > MAX_WAIT_MS) {
+        throw new Error('Evaluation timed out.');
+      }
+    }
+  } catch (err) {
+    evalLoading.classList.add('hidden');
+    showToast(err.message || 'Evaluation failed.', 'error', 6000);
   } finally {
     evalBtn.disabled = false;
   }

@@ -12,7 +12,6 @@ Each metric is scored 0.0–1.0 using Gemma 4 as an LLM-as-judge.
 Overall score = harmonic mean (penalises any weak dimension).
 """
 
-import asyncio
 import json
 import re
 import os
@@ -34,17 +33,17 @@ INVOKE_URL     = os.getenv(
 
 # ── LLM Judge (non-streaming, deterministic) ──────────────────────────────────
 
-async def _judge(prompt: str) -> dict:
+async def _judge(prompt: str, client: httpx.AsyncClient) -> dict:
     """
     Call Gemma 4 in non-streaming mode as an evaluator judge.
     Returns {"score": float, "reason": str}.
-    Temperature = 0 for deterministic, reproducible scores.
+    Temperature = 0.01 for deterministic, reproducible scores (satisfies NVIDIA >0.0 check).
     """
     payload = {
         "model": GEMMA_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 256,
-        "temperature": 0.0,
+        "temperature": 0.01,
         "stream": False,
     }
     headers = {
@@ -53,10 +52,9 @@ async def _judge(prompt: str) -> dict:
         "Content-Type": "application/json",
     }
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(INVOKE_URL, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    resp = await client.post(INVOKE_URL, headers=headers, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
 
     raw = data["choices"][0]["message"]["content"]
 
@@ -83,7 +81,7 @@ async def _judge(prompt: str) -> dict:
 
 # ── Metric 1: Faithfulness ────────────────────────────────────────────────────
 
-async def evaluate_faithfulness(question: str, answer: str, contexts: list[str]) -> dict:
+async def evaluate_faithfulness(question: str, answer: str, contexts: list[str], client: httpx.AsyncClient) -> dict:
     """
     Faithfulness measures whether every claim in the answer is supported
     by the retrieved contexts. Score 1.0 = fully grounded, no hallucination.
@@ -109,12 +107,12 @@ Identify each claim in the answer and check if it is supported by the passages.
 Respond with ONLY valid JSON — no other text:
 {{"score": <float 0.0-1.0>, "reason": "<one sentence justification>"}}"""
 
-    return await _judge(prompt)
+    return await _judge(prompt, client)
 
 
 # ── Metric 2: Answer Relevance ────────────────────────────────────────────────
 
-async def evaluate_answer_relevance(question: str, answer: str) -> dict:
+async def evaluate_answer_relevance(question: str, answer: str, client: httpx.AsyncClient) -> dict:
     """
     Answer Relevance measures whether the answer actually addresses the question.
     Score 1.0 = completely on-topic, Score 0.0 = completely off-topic.
@@ -135,12 +133,12 @@ Consider: Does the answer address what was asked? Is the response focused?
 Respond with ONLY valid JSON — no other text:
 {{"score": <float 0.0-1.0>, "reason": "<one sentence justification>"}}"""
 
-    return await _judge(prompt)
+    return await _judge(prompt, client)
 
 
 # ── Metric 3: Context Precision ───────────────────────────────────────────────
 
-async def evaluate_context_precision(question: str, contexts: list[str]) -> dict:
+async def evaluate_context_precision(question: str, contexts: list[str], client: httpx.AsyncClient) -> dict:
     """
     Context Precision measures whether the retrieved passages are relevant
     to the question. Score 1.0 = all chunks useful, Score 0.0 = all noise.
@@ -163,7 +161,7 @@ For each passage, judge if it is relevant to the question. Compute the fraction.
 Respond with ONLY valid JSON — no other text:
 {{"score": <float 0.0-1.0>, "reason": "<one sentence justification>"}}"""
 
-    return await _judge(prompt)
+    return await _judge(prompt, client)
 
 
 # ── Full Evaluation ───────────────────────────────────────────────────────────
@@ -174,15 +172,14 @@ async def run_full_evaluation(
     contexts: list[dict]   # [{"text": str, "source": str, "page": int}]
 ) -> dict:
     """
-    Run all three RAGAS metrics concurrently and return a unified report.
+    Run all three RAGAS metrics sequentially using a single AsyncClient and return a unified report.
     """
     texts = [c["text"] for c in contexts]
 
-    faithfulness_r, relevance_r, precision_r = await asyncio.gather(
-        evaluate_faithfulness(question, answer, texts),
-        evaluate_answer_relevance(question, answer),
-        evaluate_context_precision(question, texts),
-    )
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        faithfulness_r = await evaluate_faithfulness(question, answer, texts, client)
+        relevance_r = await evaluate_answer_relevance(question, answer, client)
+        precision_r = await evaluate_context_precision(question, texts, client)
 
     # Harmonic mean: penalises any single weak metric
     scores = [faithfulness_r["score"], relevance_r["score"], precision_r["score"]]
