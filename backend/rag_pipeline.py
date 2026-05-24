@@ -24,8 +24,10 @@ logger = logging.getLogger(__name__)
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
-CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 800))
-CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 100))
+# NVIDIA nv-embedqa-e5-v5 hard limit: 512 tokens per chunk.
+# Legal text is ~1.1 chars/token, so 400 chars ≈ 350 tokens — safely under the limit.
+CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 400))
+CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
 
 COLLECTION_NAME = "legal_docs"
@@ -41,9 +43,9 @@ class NVIDIAEmbeddingFunction(EmbeddingFunction):
         if not self.api_key:
             raise ValueError("NVIDIA_API_KEY is not set. Please add it to backend/.env")
 
-        # NVIDIA nv-embedqa-e5-v5 allows max 50 texts per request and ~512 tokens each.
-        # Truncate any chunk that's too long (2 000 chars ≈ 400 tokens — safely under limit).
-        MAX_CHARS = 2000
+        # NVIDIA nv-embedqa-e5-v5: hard limit of 512 tokens per text.
+        # Legal text is ~1.1 chars/token, so clamp at 500 chars (≈440 tokens) to be safe.
+        MAX_CHARS = 500
         safe_input = [t[:MAX_CHARS] if len(t) > MAX_CHARS else t for t in input]
 
         headers = {
