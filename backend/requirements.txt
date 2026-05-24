@@ -7,4 +7,3 @@ chromadb==0.6.3
 python-dotenv==1.0.1
 httpx==0.28.1
 aiofiles==24.1.0
-posthog==3.5.0
