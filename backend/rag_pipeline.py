@@ -10,6 +10,7 @@ Pinecone Serverless free tier (https://app.pinecone.io):
 
 import os
 import time
+import asyncio
 import hashlib
 import logging
 from pathlib import Path
@@ -52,7 +53,7 @@ VECTOR_SIZE = 1024
 
 def _get_embeddings(texts: list[str], input_type: str = "passage") -> list[list[float]]:
     """
-    Call the NVIDIA Embeddings API.
+    Call the NVIDIA Embeddings API (synchronous — used by retrieve/retrieve_raw).
     input_type='passage' for indexing documents, 'query' for search queries.
     Hard-clamps each text to 500 chars to stay within the 512-token model limit.
     """
@@ -93,6 +94,93 @@ def _get_embeddings(texts: list[str], input_type: str = "passage") -> list[list[
         res_data = response.json()
 
     return [item["embedding"] for item in sorted(res_data["data"], key=lambda x: x["index"])]
+
+
+async def _get_embeddings_async(
+    texts: list[str],
+    input_type: str = "passage",
+    client: httpx.AsyncClient = None,
+) -> list[list[float]]:
+    """
+    Async version of _get_embeddings — used during ingestion so multiple
+    embedding batches can be awaited concurrently.
+    """
+    if not NVIDIA_API_KEY:
+        raise ValueError(
+            "NVIDIA_API_KEY is not set. "
+            "Please add it to your Render environment variables."
+        )
+
+    MAX_CHARS = 500
+    safe_texts = [t[:MAX_CHARS] for t in texts]
+
+    headers = {
+        "Authorization": f"Bearer {NVIDIA_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": EMBED_MODEL,
+        "input": safe_texts,
+        "input_type": input_type,
+        "encoding_format": "float",
+    }
+
+    _own_client = client is None
+    if _own_client:
+        client = httpx.AsyncClient(timeout=60.0)
+
+    try:
+        response = await client.post(
+            "https://integrate.api.nvidia.com/v1/embeddings",
+            headers=headers,
+            json=payload,
+        )
+        if not response.is_success:
+            try:
+                err_detail = response.json()
+            except Exception:
+                err_detail = response.text
+            raise RuntimeError(
+                f"NVIDIA Embeddings API error {response.status_code}: {err_detail}"
+            )
+        res_data = response.json()
+    finally:
+        if _own_client:
+            await client.aclose()
+
+    return [item["embedding"] for item in sorted(res_data["data"], key=lambda x: x["index"])]
+
+
+async def _embed_all_batches_parallel(
+    all_chunks: list[str],
+    input_type: str = "passage",
+    batch_size: int = 50,
+    max_concurrent: int = 5,
+) -> list[list[float]]:
+    """
+    Embed all chunks in parallel batches.
+    max_concurrent caps simultaneous NVIDIA API calls to avoid rate-limit errors.
+    Returns a flat list of embeddings in the same order as all_chunks.
+    """
+    semaphore = asyncio.Semaphore(max_concurrent)
+    batches = [
+        all_chunks[i : i + batch_size]
+        for i in range(0, len(all_chunks), batch_size)
+    ]
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+
+        async def _embed_batch(batch: list[str]) -> list[list[float]]:
+            async with semaphore:
+                return await _get_embeddings_async(batch, input_type=input_type, client=client)
+
+        results = await asyncio.gather(*[_embed_batch(b) for b in batches])
+
+    # Flatten results (each result is a list of vectors for one batch)
+    flat: list[list[float]] = []
+    for vectors in results:
+        flat.extend(vectors)
+    return flat
 
 
 # ── Pinecone client (singleton) ───────────────────────────────────────────────
@@ -195,7 +283,7 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
 
 # ── Ingestion ─────────────────────────────────────────────────────────────────
 
-def ingest_document(file_path: str, filename: str) -> dict:
+async def ingest_document(file_path: str, filename: str) -> dict:
     """
     Extract → chunk → embed → store in Pinecone.
     Returns stats dict: {doc_id, filename, pages, chunks}.
@@ -234,24 +322,25 @@ def ingest_document(file_path: str, filename: str) -> dict:
                 "text":      chunk,
             })
 
-    # Batch embed + upsert — NVIDIA allows max 50 texts per call
-    EMBED_BATCH = 50
+    # ── Parallel embedding — all batches run concurrently (up to 5 at once) ──
+    # NVIDIA allows max 50 texts per embed call; Pinecone upsert accepts up to 100.
+    EMBED_BATCH   = 50   # NVIDIA limit
+    UPSERT_BATCH  = 100  # Pinecone limit (double the embed batch → fewer round-trips)
     total_upserted = 0
 
-    for i in range(0, len(all_chunks), EMBED_BATCH):
-        batch_texts = all_chunks[i : i + EMBED_BATCH]
-        batch_ids   = all_ids[i : i + EMBED_BATCH]
-        batch_meta  = all_metadata[i : i + EMBED_BATCH]
+    logger.info("Embedding %d chunks in parallel batches of %d …", len(all_chunks), EMBED_BATCH)
+    all_vectors = await _embed_all_batches_parallel(
+        all_chunks, input_type="passage", batch_size=EMBED_BATCH, max_concurrent=5
+    )
 
-        vectors = _get_embeddings(batch_texts, input_type="passage")
-
-        # Pinecone upsert accepts up to 100 vectors per call
-        records = [
-            {"id": vid, "values": vec, "metadata": meta}
-            for vid, vec, meta in zip(batch_ids, vectors, batch_meta)
-        ]
-        index.upsert(vectors=records)
-        total_upserted += len(records)
+    # Upsert into Pinecone in batches of 100
+    records_all = [
+        {"id": vid, "values": vec, "metadata": meta}
+        for vid, vec, meta in zip(all_ids, all_vectors, all_metadata)
+    ]
+    for i in range(0, len(records_all), UPSERT_BATCH):
+        index.upsert(vectors=records_all[i : i + UPSERT_BATCH])
+        total_upserted += len(records_all[i : i + UPSERT_BATCH])
 
     # ── Wait for Pinecone eventual consistency ────────────────────────────────
     # Pinecone serverless has a propagation delay after upsert — vectors are not
@@ -285,8 +374,8 @@ def _wait_for_pinecone_ready(index, doc_id: str, expected_chunks: int, timeout: 
     probe_id = f"{doc_id}_p1_c0"
     deadline = time.time() + timeout
 
-    # Short initial sleep — Pinecone typically propagates within 3–8 s
-    time.sleep(3)
+    # Reduced initial sleep: 1 s instead of 3 s — Pinecone is often ready sooner.
+    time.sleep(1)
 
     while time.time() < deadline:
         try:
@@ -301,7 +390,7 @@ def _wait_for_pinecone_ready(index, doc_id: str, expected_chunks: int, timeout: 
                 return
         except Exception as e:
             logger.warning("Pinecone readiness probe failed (will retry): %s", e)
-        time.sleep(2)
+        time.sleep(1)  # Poll every 1 s instead of 2 s for faster detection
 
     logger.warning(
         "Pinecone consistency wait timed out after %ds for doc '%s' — "

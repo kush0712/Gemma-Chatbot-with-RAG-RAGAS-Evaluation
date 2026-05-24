@@ -94,10 +94,12 @@ async def health():
 
 
 def _ingest_in_background(job_id: str, tmp_path: str, filename: str, ext: str):
-    """Runs in a background thread — safe to be slow; not bound by HTTP timeout."""
+    """Runs in a background thread — safe to be slow; not bound by HTTP timeout.
+    ingest_document is now async, so we drive it with asyncio.run() here."""
     try:
         _upload_jobs[job_id]["status"] = "processing"
-        stats = ingest_document(tmp_path, filename)
+        import asyncio as _asyncio
+        stats = _asyncio.run(ingest_document(tmp_path, filename))
         _upload_jobs[job_id] = {
             "status":   "done",
             "result":   {

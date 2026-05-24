@@ -50,11 +50,12 @@ def _build_payload(user_prompt: str) -> dict:
             {"role": "system", "content": LEGAL_SYSTEM_PROMPT},
             {"role": "user",   "content": user_prompt},
         ],
-        "max_tokens": 16384,
+        "max_tokens": 2048,   # Legal answers rarely exceed ~600 tokens; 2048 is generous.
         "temperature": 0.10,   # Low temp for factual legal answers
         "top_p": 0.95,
         "stream": True,
-        "chat_template_kwargs": {"enable_thinking": True},
+        # enable_thinking removed: it forces the model to emit a hidden reasoning
+        # chain that we strip anyway — disabling it answers ~2-3x faster.
     }
 
 

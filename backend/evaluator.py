@@ -200,9 +200,13 @@ async def run_full_evaluation(
     texts = [c["text"] for c in contexts]
 
     async with httpx.AsyncClient(timeout=120.0) as client:
-        faithfulness_r = await evaluate_faithfulness(question, answer, texts, client)
-        relevance_r = await evaluate_answer_relevance(question, answer, client)
-        precision_r = await evaluate_context_precision(question, texts, client)
+        # Run all three judge calls concurrently — they are completely independent.
+        # asyncio.gather fires all three at once; total time ≈ slowest single call.
+        faithfulness_r, relevance_r, precision_r = await asyncio.gather(
+            evaluate_faithfulness(question, answer, texts, client),
+            evaluate_answer_relevance(question, answer, client),
+            evaluate_context_precision(question, texts, client),
+        )
 
     # Harmonic mean: penalises any single weak metric
     scores = [faithfulness_r["score"], relevance_r["score"], precision_r["score"]]
