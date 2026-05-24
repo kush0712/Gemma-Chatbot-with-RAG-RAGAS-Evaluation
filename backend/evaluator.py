@@ -16,6 +16,7 @@ import json
 import re
 import os
 import logging
+import asyncio
 import httpx
 from dotenv import load_dotenv
 
@@ -36,6 +37,7 @@ INVOKE_URL     = os.getenv(
 async def _judge(prompt: str, client: httpx.AsyncClient) -> dict:
     """
     Call Gemma 4 in non-streaming mode as an evaluator judge.
+    Includes robust retries with exponential backoff for transient timeouts and status errors.
     Returns {"score": float, "reason": str}.
     Temperature = 0.01 for deterministic, reproducible scores (satisfies NVIDIA >0.0 check).
     """
@@ -52,9 +54,30 @@ async def _judge(prompt: str, client: httpx.AsyncClient) -> dict:
         "Content-Type": "application/json",
     }
 
-    resp = await client.post(INVOKE_URL, headers=headers, json=payload)
-    resp.raise_for_status()
-    data = resp.json()
+    max_retries = 3
+    backoff_factor = 2.0
+    initial_delay = 2.0
+
+    data = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = await client.post(INVOKE_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except (httpx.HTTPError, httpx.TimeoutException) as exc:
+            if attempt == max_retries:
+                logger.error("Judge API request failed permanently after %d attempts: %s", max_retries, exc)
+                raise
+            delay = initial_delay * (backoff_factor ** (attempt - 1))
+            logger.warning(
+                "Judge API request failed on attempt %d: %s. Retrying in %.1fs...",
+                attempt, exc, delay
+            )
+            await asyncio.sleep(delay)
+
+    if not data or "choices" not in data or not data["choices"]:
+        raise RuntimeError("NVIDIA API response did not contain choices.")
 
     raw = data["choices"][0]["message"]["content"]
 

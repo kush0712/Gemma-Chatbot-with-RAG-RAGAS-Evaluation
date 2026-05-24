@@ -12,10 +12,14 @@ Thinking : enable_thinking=True for extended reasoning on legal text
 import os
 import json
 import re
+import asyncio
+import logging
 import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 GEMMA_MODEL    = os.getenv("GEMMA_MODEL", "google/gemma-4-31b-it")
@@ -134,13 +138,31 @@ async def query_gemma(user_question: str, context_chunks: list[dict]) -> str:
         "Content-Type": "application/json",
     }
 
-    # ── Stream the response ────────────────────────────────────────────────
+    # ── Stream the response with retries ──────────────────────────────────
+    max_retries = 3
+    backoff_factor = 2.0
+    initial_delay = 2.0
+
+    raw_lines = None
     async with httpx.AsyncClient(timeout=180.0) as client:
-        async with client.stream(
-            "POST", INVOKE_URL, headers=headers, json=payload
-        ) as response:
-            response.raise_for_status()
-            raw_lines = [line async for line in response.aiter_lines()]
+        for attempt in range(1, max_retries + 1):
+            try:
+                async with client.stream(
+                    "POST", INVOKE_URL, headers=headers, json=payload
+                ) as response:
+                    response.raise_for_status()
+                    raw_lines = [line async for line in response.aiter_lines()]
+                break
+            except (httpx.HTTPError, httpx.TimeoutException) as exc:
+                if attempt == max_retries:
+                    logger.error("Gemma API request failed permanently after %d attempts: %s", max_retries, exc)
+                    raise
+                delay = initial_delay * (backoff_factor ** (attempt - 1))
+                logger.warning(
+                    "Gemma API request failed on attempt %d: %s. Retrying in %.1fs...",
+                    attempt, exc, delay
+                )
+                await asyncio.sleep(delay)
 
     answer = _parse_sse_stream(raw_lines)
 

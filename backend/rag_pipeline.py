@@ -25,10 +25,15 @@ logger = logging.getLogger(__name__)
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
 # NVIDIA nv-embedqa-e5-v5 hard limit: 512 tokens per chunk.
-# Legal text is ~1.1 chars/token, so 400 chars ≈ 350 tokens — safely under the limit.
-CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 400))
-CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
+# 512 tokens equates to roughly 2000 characters. 
+# We default CHUNK_SIZE to 800, which is perfectly and safely under the limit.
+CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 800))
+CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 100))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
+
+# Similarity scoring configurations
+MIN_SIMILARITY_SCORE      = float(os.getenv("MIN_SIMILARITY_SCORE", 0.60))
+RELATIVE_THRESHOLD_FACTOR = float(os.getenv("RELATIVE_THRESHOLD_FACTOR", 0.88))
 
 COLLECTION_NAME = "legal_docs"
 EMBED_MODEL     = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
@@ -44,8 +49,9 @@ class NVIDIAEmbeddingFunction(EmbeddingFunction):
             raise ValueError("NVIDIA_API_KEY is not set. Please add it to backend/.env")
 
         # NVIDIA nv-embedqa-e5-v5: hard limit of 512 tokens per text.
-        # Legal text is ~1.1 chars/token, so clamp at 500 chars (≈440 tokens) to be safe.
-        MAX_CHARS = 500
+        # ~4 chars per token means 512 tokens ≈ 2000 chars. We split safely at 2000 chars
+        # to ensure the full 800-character chunks are completely embedded.
+        MAX_CHARS = 2000
         safe_input = [t[:MAX_CHARS] if len(t) > MAX_CHARS else t for t in input]
 
         headers = {
@@ -254,7 +260,7 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
         })
 
     # 1. Apply absolute safety floor (discard completely irrelevant chunks)
-    chunks = [c for c in chunks if c["score"] > 0.25]
+    chunks = [c for c in chunks if c["score"] >= MIN_SIMILARITY_SCORE]
 
     # 2. Apply Relative Dynamic Thresholding
     if chunks:
@@ -262,8 +268,8 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
         chunks = sorted(chunks, key=lambda x: x["score"], reverse=True)
         top_score = chunks[0]["score"]
         
-        # Keep other chunks only if they score within 75% of the top-performing chunk
-        relative_cutoff = top_score * 0.75
+        # Keep other chunks only if they score within the configured ratio of the top-performing chunk
+        relative_cutoff = top_score * RELATIVE_THRESHOLD_FACTOR
         chunks = [c for c in chunks if c["score"] >= relative_cutoff]
 
     return chunks
