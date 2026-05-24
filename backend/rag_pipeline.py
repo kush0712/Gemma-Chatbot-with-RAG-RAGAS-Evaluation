@@ -1,23 +1,35 @@
 """
 rag_pipeline.py
 Handles document ingestion (PDF / DOCX) and semantic retrieval using
-sentence-transformers + ChromaDB — all running 100% locally.
+NVIDIA embeddings + Qdrant Cloud vector database.
+
+Qdrant Cloud (https://cloud.qdrant.io) provides a FREE 1GB cluster that
+persists across Render restarts/redeploys — no disk needed, no paid tier.
 """
 
 import os
 import re
+import uuid
 import hashlib
 import logging
 from pathlib import Path
 from typing import Optional
 
 import pdfplumber
-import chromadb
 import httpx
-from chromadb import EmbeddingFunction, Documents, Embeddings
-from chromadb.config import Settings as ChromaSettings
 from docx import Document as DocxDocument
 from dotenv import load_dotenv
+
+from qdrant_client import QdrantClient
+from qdrant_client.models import (
+    Distance,
+    VectorParams,
+    PointStruct,
+    Filter,
+    FieldCondition,
+    MatchValue,
+    FilterSelector,
+)
 
 load_dotenv()
 
@@ -25,21 +37,11 @@ logger = logging.getLogger(__name__)
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 
-# On Render, the local filesystem is ephemeral — everything in the repo directory
-# is wiped on every deploy/restart. Use a Render Persistent Disk mounted at
-# /opt/render/project/src/chroma_data, which survives restarts. The CHROMA_DB_PATH
-# env var in render.yaml should be set to that path.
-# Locally, default to ./chroma_db as before.
-_IS_RENDER = os.getenv("RENDER", "").lower() in ("true", "1", "yes")
-_DEFAULT_CHROMA_PATH = (
-    "/opt/render/project/src/chroma_data" if _IS_RENDER else "./chroma_db"
-)
-CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", _DEFAULT_CHROMA_PATH)
+# Qdrant Cloud credentials — set these in your Render dashboard environment vars.
+# Create a free cluster at https://cloud.qdrant.io (no credit card required).
+QDRANT_URL     = os.getenv("QDRANT_URL", "")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
 
-# NVIDIA nv-embedqa-e5-v5 hard limit: 512 tokens per chunk.
-# Legal text has a high token density (~1.1 characters per token in standard formatting),
-# meaning 512 tokens corresponds to roughly 560 characters.
-# We set CHUNK_SIZE to 500 and clamp input at 500 to ensure we NEVER exceed the limit.
 CHUNK_SIZE     = int(os.getenv("CHUNK_SIZE", 500))
 CHUNK_OVERLAP  = int(os.getenv("CHUNK_OVERLAP", 50))
 TOP_K          = int(os.getenv("TOP_K_RESULTS", 5))
@@ -50,76 +52,91 @@ RELATIVE_THRESHOLD_FACTOR = float(os.getenv("RELATIVE_THRESHOLD_FACTOR", 0.88))
 
 COLLECTION_NAME = "legal_docs"
 EMBED_MODEL     = os.getenv("EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
-
-class NVIDIAEmbeddingFunction(EmbeddingFunction):
-    def __init__(self, api_key: str, model_name: str = EMBED_MODEL):
-        self.api_key = api_key
-        self.model_name = model_name
-        self.api_url = "https://integrate.api.nvidia.com/v1/embeddings"
-
-    def __call__(self, input: Documents) -> Embeddings:
-        if not self.api_key:
-            raise ValueError("NVIDIA_API_KEY is not set. Please add it to backend/.env")
-
-        # NVIDIA nv-embedqa-e5-v5: hard limit of 512 tokens per text.
-        # Clamp strictly at 500 characters to prevent 400 Bad Request errors.
-        MAX_CHARS = 500
-        safe_input = [t[:MAX_CHARS] if len(t) > MAX_CHARS else t for t in input]
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        payload = {
-            "model": self.model_name,
-            "input": safe_input,
-            "input_type": "passage",
-            "encoding_format": "float"
-        }
-
-        with httpx.Client(timeout=60.0) as client:
-            response = client.post(self.api_url, headers=headers, json=payload)
-            if not response.is_success:
-                # Expose the actual NVIDIA error body before ChromaDB can swallow it
-                try:
-                    err_detail = response.json()
-                except Exception:
-                    err_detail = response.text
-                raise RuntimeError(
-                    f"NVIDIA Embeddings API error {response.status_code}: {err_detail}"
-                )
-            res_data = response.json()
-
-        sorted_data = sorted(res_data["data"], key=lambda x: x["index"])
-        return [item["embedding"] for item in sorted_data]
-
-# ── ChromaDB client (singleton) ──────────────────────────────────────────────
-
-_chroma_client: Optional[chromadb.PersistentClient] = None
-_collection    = None
+# nv-embedqa-e5-v5 produces 1024-dimensional vectors
+VECTOR_SIZE     = 1024
 
 
-def _get_collection():
-    global _chroma_client, _collection
-    if _collection is None:
-        Path(CHROMA_DB_PATH).mkdir(parents=True, exist_ok=True)
-        # Pass Settings directly — the ONLY guaranteed way to disable telemetry
-        # in chromadb 0.6.x regardless of what env vars are set. This permanently
-        # eliminates the "posthog capture() takes 1 positional argument but 3 were
-        # given" error that appears in Render logs.
-        _chroma_client = chromadb.PersistentClient(
-            path=CHROMA_DB_PATH,
-            settings=ChromaSettings(anonymized_telemetry=False),
+# ── NVIDIA Embeddings ─────────────────────────────────────────────────────────
+
+def _get_embeddings(texts: list[str], input_type: str = "passage") -> list[list[float]]:
+    """
+    Call the NVIDIA Embeddings API.
+    input_type='passage' for indexing documents, 'query' for search queries.
+    Hard-clamps each text to 500 chars to stay within the 512-token model limit.
+    """
+    if not NVIDIA_API_KEY:
+        raise ValueError(
+            "NVIDIA_API_KEY is not set. "
+            "Please add it to your Render environment variables."
         )
-        logger.info("ChromaDB PersistentClient initialised at: %s", CHROMA_DB_PATH)
-        embed_fn = NVIDIAEmbeddingFunction(api_key=NVIDIA_API_KEY, model_name=EMBED_MODEL)
-        _collection = _chroma_client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            embedding_function=embed_fn,
-            metadata={"hnsw:space": "cosine"},
+
+    MAX_CHARS = 500
+    safe_texts = [t[:MAX_CHARS] for t in texts]
+
+    headers = {
+        "Authorization": f"Bearer {NVIDIA_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": EMBED_MODEL,
+        "input": safe_texts,
+        "input_type": input_type,
+        "encoding_format": "float",
+    }
+
+    with httpx.Client(timeout=60.0) as client:
+        response = client.post(
+            "https://integrate.api.nvidia.com/v1/embeddings",
+            headers=headers,
+            json=payload,
         )
-    return _collection
+        if not response.is_success:
+            try:
+                err_detail = response.json()
+            except Exception:
+                err_detail = response.text
+            raise RuntimeError(
+                f"NVIDIA Embeddings API error {response.status_code}: {err_detail}"
+            )
+        res_data = response.json()
+
+    return [item["embedding"] for item in sorted(res_data["data"], key=lambda x: x["index"])]
+
+
+# ── Qdrant client (singleton) ─────────────────────────────────────────────────
+
+_qdrant_client: Optional[QdrantClient] = None
+
+
+def _get_client() -> QdrantClient:
+    global _qdrant_client
+    if _qdrant_client is None:
+        if not QDRANT_URL:
+            raise RuntimeError(
+                "QDRANT_URL is not set. "
+                "Create a free cluster at https://cloud.qdrant.io and add "
+                "QDRANT_URL and QDRANT_API_KEY to your Render environment variables."
+            )
+        _qdrant_client = QdrantClient(
+            url=QDRANT_URL,
+            api_key=QDRANT_API_KEY or None,
+        )
+        # Create the collection if it doesn't already exist
+        existing_names = {c.name for c in _qdrant_client.get_collections().collections}
+        if COLLECTION_NAME not in existing_names:
+            _qdrant_client.create_collection(
+                collection_name=COLLECTION_NAME,
+                vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
+            )
+            logger.info("Created Qdrant collection '%s'", COLLECTION_NAME)
+        else:
+            logger.info("Connected to existing Qdrant collection '%s'", COLLECTION_NAME)
+    return _qdrant_client
+
+
+def _str_to_uuid(s: str) -> str:
+    """Convert any string to a deterministic UUID v5 (Qdrant requires UUID or int point IDs)."""
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, s))
 
 
 # ── Text extraction ───────────────────────────────────────────────────────────
@@ -129,18 +146,16 @@ def _extract_pdf(file_path: str) -> list[dict]:
     pages = []
     with pdfplumber.open(file_path) as pdf:
         for i, page in enumerate(pdf.pages, start=1):
-            text = page.extract_text() or ""
-            text = text.strip()
+            text = (page.extract_text() or "").strip()
             if text:
                 pages.append({"page": i, "text": text})
     return pages
 
 
 def _extract_docx(file_path: str) -> list[dict]:
-    """Returns list of {page: int, text: str} (DOCX has no native pages, we group paragraphs)."""
+    """Returns list of {page: int, text: str} (DOCX has no native pages)."""
     doc = DocxDocument(file_path)
     full_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-    # Treat the whole DOCX as page 1
     return [{"page": 1, "text": full_text}] if full_text else []
 
 
@@ -179,7 +194,6 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
             else:
                 if current.strip():
                     chunks.append(current.strip())
-                # Start fresh, but keep overlap
                 overlap_text = current[-overlap:] if overlap and current else ""
                 current = overlap_text + (sep if overlap_text else "") + part
         if current.strip():
@@ -193,56 +207,70 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
 
 def ingest_document(file_path: str, filename: str) -> dict:
     """
-    Extract → chunk → embed → store in ChromaDB.
+    Extract → chunk → embed → store in Qdrant Cloud.
     Returns stats dict: {doc_id, filename, pages, chunks}.
     """
-    collection = _get_collection()
+    client = _get_client()
 
-    # Create a stable doc_id from the filename
+    # Stable doc_id from filename
     doc_id = hashlib.md5(filename.encode()).hexdigest()
 
     # Delete any previous version of this file
-    existing = collection.get(where={"doc_id": doc_id})
-    if existing["ids"]:
-        collection.delete(ids=existing["ids"])
-        logger.info("Deleted %d existing chunks for %s", len(existing["ids"]), filename)
+    client.delete(
+        collection_name=COLLECTION_NAME,
+        points_selector=FilterSelector(
+            filter=Filter(
+                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+            )
+        ),
+    )
+    logger.info("Deleted existing chunks for '%s' (if any)", filename)
 
     pages = _extract_text(file_path)
     if not pages:
         raise ValueError("No extractable text found in document.")
 
     all_chunks   = []
-    all_ids      = []
-    all_metadatas = []
+    all_uuids    = []
+    all_payloads = []
 
     for page_data in pages:
         raw_chunks = _chunk_text(page_data["text"])
         for j, chunk in enumerate(raw_chunks):
-            chunk_id = f"{doc_id}_p{page_data['page']}_c{j}"
+            chunk_key = f"{doc_id}_p{page_data['page']}_c{j}"
+            all_uuids.append(_str_to_uuid(chunk_key))
             all_chunks.append(chunk)
-            all_ids.append(chunk_id)
-            all_metadatas.append({
-                "doc_id":   doc_id,
-                "filename": filename,
-                "page":     page_data["page"],
+            all_payloads.append({
+                "doc_id":    doc_id,
+                "filename":  filename,
+                "page":      page_data["page"],
                 "chunk_idx": j,
+                # Text is stored in the payload so retrieval works without a separate store
+                "text":      chunk,
             })
 
-    # Batch upsert — NVIDIA allows max 50 texts per embedding request
+    # Batch embed + upsert — NVIDIA allows max 50 texts per embedding request
     BATCH = 50
+    total_upserted = 0
     for i in range(0, len(all_chunks), BATCH):
-        collection.upsert(
-            ids=all_ids[i:i+BATCH],
-            documents=all_chunks[i:i+BATCH],
-            metadatas=all_metadatas[i:i+BATCH],
-        )
+        batch_texts    = all_chunks[i : i + BATCH]
+        batch_ids      = all_uuids[i : i + BATCH]
+        batch_payloads = all_payloads[i : i + BATCH]
 
-    logger.info("Ingested '%s': %d pages, %d chunks", filename, len(pages), len(all_chunks))
+        vectors = _get_embeddings(batch_texts, input_type="passage")
+        points  = [
+            PointStruct(id=pid, vector=vec, payload=pl)
+            for pid, vec, pl in zip(batch_ids, vectors, batch_payloads)
+        ]
+        client.upsert(collection_name=COLLECTION_NAME, points=points)
+        total_upserted += len(points)
+
+    logger.info("Ingested '%s': %d pages, %d chunks", filename, len(pages), total_upserted)
     return {
         "doc_id":   doc_id,
         "filename": filename,
         "pages":    len(pages),
-        "chunks":   len(all_chunks),
+        "chunks":   total_upserted,
     }
 
 
@@ -250,45 +278,48 @@ def ingest_document(file_path: str, filename: str) -> dict:
 
 def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -> list[dict]:
     """
-    Semantic similarity search.
+    Semantic similarity search against Qdrant Cloud.
     doc_filter: optional filename to restrict search to one document.
     Returns list of {text, source, page, score}.
     """
-    collection = _get_collection()
-    where_clause = {"filename": doc_filter} if doc_filter else None
+    client = _get_client()
 
-    results = collection.query(
-        query_texts=[query],
-        n_results=min(top_k, collection.count() or 1),
-        where=where_clause,
-        include=["documents", "metadatas", "distances"],
+    # Embed the query with input_type="query" (required by nv-embedqa-e5-v5)
+    query_vector = _get_embeddings([query], input_type="query")[0]
+
+    search_filter = None
+    if doc_filter:
+        search_filter = Filter(
+            must=[FieldCondition(key="filename", match=MatchValue(value=doc_filter))]
+        )
+
+    results = client.search(
+        collection_name=COLLECTION_NAME,
+        query_vector=query_vector,
+        query_filter=search_filter,
+        limit=top_k,
+        with_payload=True,
     )
 
     chunks = []
-    docs_list   = results.get("documents", [[]])[0]
-    metas_list  = results.get("metadatas",  [[]])[0]
-    dists_list  = results.get("distances",  [[]])[0]
-
-    for doc_text, meta, dist in zip(docs_list, metas_list, dists_list):
-        # Cosine distance → similarity score (0–1)
-        score = round(1 - dist, 4)
+    for hit in results:
+        # Qdrant cosine similarity score: 0.0–1.0 (1.0 = identical)
+        score   = round(hit.score, 4)
+        payload = hit.payload or {}
         chunks.append({
-            "text":   doc_text,
-            "source": meta.get("filename", "unknown"),
-            "page":   meta.get("page", 0),
+            "text":   payload.get("text", ""),
+            "source": payload.get("filename", "unknown"),
+            "page":   payload.get("page", 0),
             "score":  score,
         })
 
-    # 1. Apply absolute safety floor (discard completely irrelevant chunks)
+    # 1. Absolute safety floor
     chunks = [c for c in chunks if c["score"] >= MIN_SIMILARITY_SCORE]
 
-    # 2. Apply Relative Dynamic Thresholding
+    # 2. Relative dynamic thresholding
     if chunks:
-        # ChromaDB query returns them sorted, but we explicitly sort to guarantee descending order
         chunks = sorted(chunks, key=lambda x: x["score"], reverse=True)
-        top_score = chunks[0]["score"]
-        
-        # Keep other chunks only if they score within the configured ratio of the top-performing chunk
+        top_score      = chunks[0]["score"]
         relative_cutoff = top_score * RELATIVE_THRESHOLD_FACTOR
         chunks = [c for c in chunks if c["score"] >= relative_cutoff]
 
@@ -299,26 +330,48 @@ def retrieve(query: str, doc_filter: Optional[str] = None, top_k: int = TOP_K) -
 
 def list_documents() -> list[dict]:
     """Return unique documents stored in the vector DB."""
-    collection = _get_collection()
-    if collection.count() == 0:
-        return []
+    client = _get_client()
 
-    results = collection.get(include=["metadatas"])
-    seen = {}
-    for meta in results["metadatas"]:
-        doc_id   = meta.get("doc_id")
-        filename = meta.get("filename", "unknown")
+    # Scroll through all stored points to aggregate document metadata
+    all_points, _ = client.scroll(
+        collection_name=COLLECTION_NAME,
+        with_payload=True,
+        limit=10_000,
+    )
+
+    seen: dict = {}
+    for point in all_points:
+        payload  = point.payload or {}
+        doc_id   = payload.get("doc_id")
+        filename = payload.get("filename", "unknown")
         if doc_id not in seen:
             seen[doc_id] = {"doc_id": doc_id, "filename": filename, "chunk_count": 0}
         seen[doc_id]["chunk_count"] += 1
+
     return list(seen.values())
 
 
 def delete_document(doc_id: str) -> int:
     """Remove all chunks for a document. Returns number of chunks deleted."""
-    collection = _get_collection()
-    existing = collection.get(where={"doc_id": doc_id})
-    if existing["ids"]:
-        collection.delete(ids=existing["ids"])
-        return len(existing["ids"])
-    return 0
+    client = _get_client()
+
+    # Count matching chunks first so we can return the deleted count
+    count_before = client.count(
+        collection_name=COLLECTION_NAME,
+        count_filter=Filter(
+            must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+        ),
+    ).count
+
+    if count_before == 0:
+        return 0
+
+    client.delete(
+        collection_name=COLLECTION_NAME,
+        points_selector=FilterSelector(
+            filter=Filter(
+                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+            )
+        ),
+    )
+    return count_before

@@ -84,11 +84,12 @@ async def serve_frontend():
 
 @app.get("/health")
 async def health():
-    from rag_pipeline import CHROMA_DB_PATH
+    from rag_pipeline import QDRANT_URL
     return {
         "status": "ok",
         "service": "BarPal.ai Legal Document Q&A",
-        "chroma_db_path": CHROMA_DB_PATH,
+        "vector_db": "Qdrant Cloud",
+        "qdrant_url": QDRANT_URL or "NOT SET — add QDRANT_URL env var",
     }
 
 

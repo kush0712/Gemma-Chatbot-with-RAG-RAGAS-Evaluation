@@ -6,26 +6,15 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     plan: free
-    # ── Persistent Disk ─────────────────────────────────────────────────────────
-    # CRITICAL: Render's filesystem is ephemeral. Without this disk, every
-    # restart/redeploy wipes the chroma_db folder and all uploaded documents are lost.
-    # This is why you saw "No relevant content found" after deploys.
-    # Free plan supports 1 GB persistent disk.
-    disk:
-      name: chroma-data
-      mountPath: /opt/render/project/src/chroma_data
-      sizeGB: 1
     envVars:
       - key: NVIDIA_API_KEY
         sync: false  # Enter your NVIDIA API key in the Render dashboard
-      # Point ChromaDB at the persistent disk — survives restarts and redeploys
-      - key: CHROMA_DB_PATH
-        value: /opt/render/project/src/chroma_data
-      # Render sets this automatically; we also set it explicitly as a fallback
-      - key: RENDER
-        value: "true"
+      # ── Qdrant Cloud (free persistent vector database) ─────────────────────
+      # Create a free cluster at https://cloud.qdrant.io (no credit card needed)
+      # Then paste the cluster URL and API key into the Render dashboard.
+      - key: QDRANT_URL
+        sync: false  # e.g. https://xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.us-east4-0.gcp.cloud.qdrant.io:6333
+      - key: QDRANT_API_KEY
+        sync: false  # The API key from your Qdrant Cloud cluster dashboard
       - key: PYTHON_VERSION
         value: "3.10.12"
-      # Disable ChromaDB telemetry at the OS level as an additional safety net
-      - key: ANONYMIZED_TELEMETRY
-        value: "False"
