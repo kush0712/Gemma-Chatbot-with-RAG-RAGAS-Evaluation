@@ -22,7 +22,7 @@ Moving beyond a basic AI wrapper, this project demonstrates technical rigor thro
 ## 🏗️ Technical Architecture
 
 ```text
-┌─────────────────┐       REST / JSON       ┌────────────────────────────────┐
+┌─────────────────┐       REST / JSON        ┌────────────────────────────────┐
 │                 │ ◄───────────────────── ► │           FastAPI Backend      │
 │  Vanilla JS UI  │                          │                                │
 │ (app.js, CSS)   │  ┌────────────────┐      │ ┌────────────────────────────┐ │
