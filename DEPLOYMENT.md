@@ -64,4 +64,5 @@ Once the build is complete and the service is live:
 1. Open your Render deployment URL (e.g. `https://barpal-ai.onrender.com`).
 2. Verify the frontend loads instantly.
 3. Check the service health by opening `https://barpal-ai.onrender.com/health` in your browser (should return `{"status":"ok"}`).
-4. Upload an NDA or Contract in the sidebar to verify parsing (`pdfplumber` / `python-docx`), cloud embeddings extraction (`nvidia/nv-embedqa-e5-v5`), and vector DB insertion (`ChromaDB`) execute successfully.
+4. Upload an NDA or Contract in the sidebar to verify parsing (`pdfplumber` / `python-docx`), cloud embedding extraction (`nvidia/nv-embedqa-e5-v5`), and vector upsert into **Pinecone** execute successfully.
+5. Poll `https://barpal-ai.onrender.com/documents` to confirm the document and its chunk count appear in Pinecone after ingestion.
