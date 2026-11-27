@@ -130,8 +130,6 @@ cargo test
 
 GitHub Actions CI (`.github/workflows/ci.yml`) runs formatting, Clippy (`-D warnings`), and all unit + `wiremock` HTTP integration tests.
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs formatting, Clippy (`-D warnings`), and all unit + `wiremock` HTTP integration tests.
-
 ---
 
 ## Current Scope & Roadmap
