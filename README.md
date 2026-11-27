@@ -1,192 +1,139 @@
-# BarPal.ai — Enterprise-Grade Legal RAG System
+# BarPal.ai — Local-First Legal Document AI (Rust)
 
-BarPal.ai is a highly performant, production-ready Retrieval-Augmented Generation (RAG) system designed to help startups and SMEs analyze legal documents (NDAs, contracts, bylaws).
+**A single-binary Rust legal RAG workspace for 100% offline contract analysis with hybrid vector-keyword search, verifiable clause citations, and claim-level hallucination scoring.**
 
-Moving beyond a basic AI wrapper, this project demonstrates technical rigor through **cloud-native embeddings** via the NVIDIA Inference API, persistent vector storage on **Pinecone Serverless**, seamless integration with **Gemma 4 (31B)**, and a robust **LLM-as-judge evaluation framework** inspired by RAGAS — all deployable for free on Render.
-
----
-
-## ✨ Core Capabilities
-
-- **Cloud-Native Embeddings**: Documents are embedded using NVIDIA's `nv-embedqa-e5-v5` model (1024-dim vectors) via the NVIDIA Inference API — no local GPU or PyTorch required.
-- **Persistent Vector Storage**: Pinecone Serverless free tier stores all vector embeddings. Data **survives Render restarts and redeploys** — unlike ephemeral local databases.
-- **Advanced Ingestion**: Parses PDFs (`pdfplumber`) and DOCX files (`python-docx`). Uses recursive character text splitting (500 char size, 50 char overlap) to preserve semantic clause boundaries.
-- **Non-Blocking Async Pipeline**: Both document ingestion and RAGAS evaluation run as **background tasks** with a job-ID polling pattern — avoiding Render's 30-second HTTP proxy timeout.
-- **Gemma 4 Powered Analysis**: Leverages Google's `gemma-4-31b-it` model via the NVIDIA Inference API for sophisticated legal reasoning, risk flagging, and contract summarization.
-- **RAGAS Evaluation Framework**: Built-in concurrent evaluation pipeline measuring *Faithfulness*, *Answer Relevance*, and *Context Precision* using LLM-as-a-judge techniques.
-- **Modern Architecture**: FastAPI backend coupled with a vanilla, zero-dependency HTML/JS/CSS frontend. The frontend polls job status endpoints for real-time progress updates without SSE.
-- **Ultra-Low RAM Footprint**: By offloading embeddings to the NVIDIA API and vectors to Pinecone, the app uses **< 80 MB RAM** — well within Render's 512 MB free tier limit.
+BarPal.ai helps founders, solo practitioners, and startup teams review NDAs, MSAs, employment contracts, and bylaws completely on `localhost`—with zero cloud APIs, zero data egress, and zero hosting costs.
 
 ---
 
-## 🏗️ Technical Architecture
+## Key Features
+
+- **100% Air-Gapped Local Execution:** Runs locally in a single **12 MB** compiled Rust binary (`Axum` + `Tokio`) with the frontend embedded via `rust-embed`, `SQLite` persistence (`~/.barpal/barpal.db`), and local **Ollama** inference (`gemma4:12b` + `nomic-embed-text`).
+- **Legal-Only Domain Enforcement:**
+  - **Upload Gate:** Multi-signal deterministic scorer rejects non-legal documents in `< 1 ms` and uses a lightweight LLM verification pass on borderline excerpts so recipes, resumes, and general prose are never indexed.
+  - **Query Gate:** Strict system guardrails and low-relevance retrieval short-circuiting refuse off-topic, non-legal prompts across `/query`, `/query/stream`, and `/evaluate`.
+- **Legal-Grade Parsing & Chunking:**
+  - **PDF:** Page-by-page extraction (`pdftotext` → `lopdf` → `pdf-extract`) with automatic local **Tesseract OCR** fallback (`pdftoppm` + `tesseract`) on scanned pages.
+  - **DOCX:** Parses `word/document.xml` directly to extract both paragraphs and tables (fee schedules, liability caps, notice periods).
+  - **Parent-Child Recursive Chunker:** Splits cleanly on UTF-8 boundaries, indexing 480-char child chunks while passing expanded clause windows + detected section headings to the LLM.
+- **Hybrid Search (`sqlite-vec` + `FTS5` + RRF):** Combines dense cosine similarity (`sqlite-vec`) with BM25 lexical search (`SQLite FTS5`) using Reciprocal Rank Fusion and span-overlap deduplication—so exact identifiers like `Section 7.2` or `$250,000` are never missed.
+- **Real-Time Streaming & Source Verification:** Live SSE token streaming, persistent multi-turn conversation context, and clickable citation chips that open a slide-over source inspector showing the exact retrieved clause text.
+- **Claim-Level RAGAS Evaluation:** Decomposes answers into atomic factual claims to verify *Faithfulness*, scores per-passage *Context Precision* and *Answer Relevance* concurrently, and reports their harmonic mean.
+- **Native Monochrome Workspace:** Clean light/dark UI (synced to OS preference) with native system typography, copy actions, click-to-filter document library, and offline block-level markdown rendering.
+
+---
+
+## Architecture
 
 ```text
-┌─────────────────┐       REST / JSON        ┌────────────────────────────────┐
-│                 │ ◄───────────────────── ► │           FastAPI Backend      │
-│  Vanilla JS UI  │                          │                                │
-│ (app.js, CSS)   │  ┌────────────────┐      │ ┌────────────────────────────┐ │
-│                 ├──► File Upload    ├──────┼─► PDF/DOCX Parsing           │ │
-│  Job Polling    │  └────────────────┘      │ │ Recursive Chunking (500c)  │ │
-│  (status API)   │                          │ └──────────────┬─────────────┘ │
-└─────────────────┘                          │                ▼               │
-                                             │ ┌────────────────────────────┐ │
-                                             │ │ NVIDIA Embeddings API      │ │
-                                             │ │ nv-embedqa-e5-v5 (1024-dim)│ │
-                                             │ └──────────────┬─────────────┘ │
-                                             │                ▼               │
-┌─────────────────────┐    Upsert / Query    │ ┌────────────────────────────┐ │
-│  Pinecone Serverless│ ◄────────────────────┼─┤ Vector Store (persistent)  │ │
-│  (Cloud, Free Tier) │                      │ └────────────────────────────┘ │
-└──────────┬──────────┘                      │                                │
-           │ Top-K Chunks                    │ ┌────────────────────────────┐ │
-           ▼                                 │ │ Gemma 4 31B API Client     │ │
-┌─────────────────────┐  System Prompt +     │ │ (SSE Stream Parsing)       │ │
-│  NVIDIA Inference   │ ◄─Context + Query────┼─┤ Retry + Exponential Backoff│ │
-│  API (Gemma 4 31B)  │                      │ └────────────────────────────┘ │
-└─────────────────────┘                      └────────────────┬───────────────┘
-                                                              ▼
-                                             ┌────────────────────────────────┐
-                                             │   RAGAS Evaluator (LLM Judge)  │
-                                             │   Faithfulness · Relevance     │
-                                             │   Context Precision            │
-                                             └────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Single Rust Binary (barpal, ~12 MB)                  │
+│                  (frontend/ embedded via rust-embed)                    │
+├─────────────────────────────────────────────────────────────────────────┤
+│  Axum HTTP + SSE Server (http://127.0.0.1:8000)                         │
+│   ├── Ingestion: PDF (pdftotext/lopdf + Tesseract OCR) & DOCX (XML)     │
+│   ├── Domain Guard: Multi-signal scorer + borderline LLM check          │
+│   ├── Chunking: Recursive UTF-8 Parent-Child Clause Splitter            │
+│   ├── Hybrid Search: SQLite FTS5 (BM25) + sqlite-vec (Cosine) + RRF     │
+│   ├── Storage: documents (SHA-256), chunks, conversations, messages       │
+│   └── SSE Streaming Q&A + Claim-Level RAGAS Evaluator                   │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ localhost HTTP
+                                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       Local Ollama Runtime                              │
+│   ├── Embeddings: nomic-embed-text                                      │
+│   └── Legal Reasoning LLM: gemma4:12b (or --model qwen3:8b)             │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
----
-
-## 🛠️ Key Engineering Decisions
-
-1. **NVIDIA Embeddings over Local Models**: Replaced `sentence-transformers` + `all-MiniLM-L6-v2` with NVIDIA's `nv-embedqa-e5-v5` via API. This drops RAM from ~800 MB to < 80 MB, making the app deployable on Render's free tier without OOM crashes. Embeddings use `input_type="passage"` for indexing and `"query"` for retrieval — matching the model's asymmetric training.
-
-2. **Pinecone Serverless over ChromaDB**: ChromaDB stores data on the local disk, which is wiped on every Render restart. Pinecone Serverless (free tier) provides 2 GB of persistent, globally available vector storage with no credit card required. Data survives redeploys.
-
-3. **Async Background Jobs with Polling**: Long-running operations (PDF ingestion with NVIDIA embedding calls, RAGAS evaluation with 3 concurrent LLM calls) are offloaded to FastAPI `BackgroundTasks`. The client receives a `job_id` immediately and polls `/upload/status/{job_id}` or `/evaluate/status/{job_id}` — completely avoiding Render's 30-second proxy timeout.
-
-4. **Parallel Batch Embedding**: During ingestion, all document chunks are embedded in parallel batches of 50 (NVIDIA's hard limit), with a `asyncio.Semaphore(5)` to cap concurrent API calls and avoid rate-limit errors. This makes large documents significantly faster to ingest.
-
-5. **Cosine Score Fallback**: `nv-embedqa-e5-v5` produces cosine scores in the 0.20–0.65 range for legal documents. A `MIN_SIMILARITY_SCORE=0.20` filter removes clear noise, but if ALL results fall below this threshold, the top-3 results are returned anyway — ensuring the LLM always has context to work with.
-
-6. **Recursive Text Splitting**: Legal documents rely heavily on paragraph structure. The chunking strategy attempts to split on `\n\n`, then `\n`, then `. ` to avoid severing legal clauses mid-sentence. Chunk size is 500 characters with 50-character overlap.
-
-7. **LLM-as-a-Judge (RAGAS)**: Evaluating RAG systems is notoriously difficult. By implementing a RAGAS-style evaluation module, the system quantitatively measures its own hallucinations and retrieval accuracy. The harmonic mean penalizes the overall score heavily if any single metric drops.
+### Engineering Evolution & Trade-Offs
+BarPal.ai originally started as a Python `FastAPI` + `ChromaDB` app, moved to `NVIDIA Inference API + Pinecone Serverless` to fit cloud free-tier memory caps, and was ultimately **re-architected into Local-First Rust + SQLite + Ollama** because:
+1. **Legal confidentiality requires local-first execution:** Real users cannot upload sensitive NDAs to shared cloud demos.
+2. **Single-binary distribution:** Shipping one native binary (`rust-embed` + bundled `SQLite`) eliminates Python virtual environments, Docker setups, and external vector DB services.
+3. **16 GB Apple Silicon tuning:** Disabling hidden thinking-token generation (`think: false`), quantizing Ollama's KV cache (`q8_0` + Flash Attention), capping `num_ctx: 4096`, and deduplicating overlapping spans cut local inference latency significantly while preserving `gemma4:12b` reasoning.
 
 ---
 
-## 🚀 Quick Start (Local Development)
+## Quick Start
 
 ### 1. Prerequisites
-- Python 3.10+
-- An **NVIDIA Inference API key** — sign up at [build.nvidia.com](https://build.nvidia.com) (free credits included)
-- A **Pinecone API key** — create a free account at [app.pinecone.io](https://app.pinecone.io) (no credit card required)
+- **Rust** (`1.80+`)
+- **Ollama**
+- Optional (for complex layouts and scanned PDF OCR): **Poppler** (`pdftotext`, `pdftoppm`) and **Tesseract** (`tesseract`)
 
-### 2. Environment Setup
-Clone the repository and set up your backend environment:
-
+On macOS (Homebrew):
 ```bash
-cd "legal llm/backend"
-python3 -m venv venv
-source venv/bin/activate          # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+brew install rust ollama poppler tesseract
 ```
 
-Create your environment file:
+### 2. Start Ollama & Pull Local Models
+For 16 GB RAM machines (recommended with Flash Attention and `q8_0` KV cache):
 ```bash
-cp .env.example .env
+OLLAMA_FLASH_ATTENTION="1" OLLAMA_KV_CACHE_TYPE="q8_0" ollama serve
 ```
-
-Edit `.env` and fill in your keys:
-```env
-# NVIDIA Inference API (embeddings + Gemma 4 LLM)
-NVIDIA_API_KEY=nvapi-<your-key>
-
-# Pinecone (persistent vector database)
-PINECONE_API_KEY=<your-pinecone-key>
-PINECONE_INDEX=legal-docs
-```
-
-> **No model download required.** Embeddings are computed via the NVIDIA API — there is no local model (~90 MB) to download.
-
-### 3. Start the Server
+In another terminal:
 ```bash
-python main.py
+ollama pull gemma4:12b
+ollama pull nomic-embed-text
 ```
-The FastAPI server will start on `http://localhost:8000` and automatically serve the frontend UI.
+
+### 3. Build & Run
+```bash
+cd backend-rs
+cargo run --release
+```
+BarPal starts at `http://127.0.0.1:8000` and opens your browser automatically.
+
+### CLI Options
+```text
+--port <PORT>            Local server port [default: 8000]
+--host <HOST>            Bind address [default: 127.0.0.1]
+--data-dir <PATH>        SQLite storage directory [default: ~/.barpal]
+--ollama-url <URL>       Ollama base URL [default: http://127.0.0.1:11434]
+--model <MODEL>          Ollama chat model [default: gemma4:12b]
+--embed-model <MODEL>    Ollama embed model [default: nomic-embed-text]
+--num-ctx <TOKENS>       Context window size [default: 4096]
+--top-k <N>              Retrieved passages per query [default: 3]
+--dev-frontend <PATH>    Serve frontend from disk during UI development
+--no-open                Do not auto-open browser on startup
+```
 
 ---
 
-## 💻 Usage Guide
-
-1. **Access the UI**: Navigate to `http://localhost:8000` in your browser.
-2. **Upload Documents**: Drag and drop your legal PDFs or DOCX files into the sidebar. The system will extract text, chunk it, embed via NVIDIA API, and upsert into Pinecone — all asynchronously with a live progress indicator.
-3. **Query**: Ask domain-specific questions such as:
-   - *"What are the intellectual property assignment clauses?"*
-   - *"Is there a non-compete? If so, what is the geographic scope and duration?"*
-   - *"Under what conditions can this contract be terminated?"*
-4. **Evaluate (RAGAS)**: Switch to the **Evaluate** tab, enter a question, and let Gemma 4 objectively score the RAG pipeline's Faithfulness, Answer Relevance, and Context Precision.
-5. **Debug Scores**: Use `GET /debug/query?q=<your+query>` to inspect raw Pinecone cosine scores before threshold filtering — useful for tuning `MIN_SIMILARITY_SCORE`.
-
----
-
-## 🔌 API Reference
-
-The backend exposes a clean RESTful API (documented interactively at `http://localhost:8000/docs`).
+## API Reference
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET`  | `/health` | Returns service status and active Pinecone index name. |
-| `POST` | `/upload` | Queues async ingestion of a PDF/DOCX. Returns `job_id` immediately. |
-| `GET`  | `/upload/status/{job_id}` | Poll ingestion job: `queued` → `processing` → `done` / `error`. |
-| `POST` | `/query` | Performs Pinecone vector search and generates an answer via Gemma 4. |
-| `POST` | `/evaluate` | Queues RAGAS evaluation as a background task. Returns `job_id`. |
-| `GET`  | `/evaluate/status/{job_id}` | Poll evaluation job: `queued` → `processing` → `done` / `error`. |
-| `GET`  | `/documents` | Lists all documents stored in Pinecone with chunk counts. |
-| `GET`  | `/debug/query` | Raw Pinecone query — returns all matches with real cosine scores, no filtering. |
-| `DELETE` | `/documents/{doc_id}` | Deletes all vectors for a document from Pinecone. |
+| `GET` | `/health` | Returns service status, SQLite doc count, and Ollama model readiness. |
+| `POST` | `/upload` | Queues async PDF/DOCX extraction, legal check, chunking, and embedding. |
+| `GET` | `/upload/status/{job_id}` | Polls ingestion job (`queued` → `processing` → `done` / `error`). |
+| `POST` | `/query/stream` | Streams SSE `sources`, `token`, and `done` events using hybrid search + Ollama. |
+| `POST` | `/query` | Non-streaming JSON Q&A endpoint. |
+| `DELETE` | `/conversations/{conv_id}` | Clears stored turns for a conversation. |
+| `POST` | `/evaluate` | Queues claim-level RAGAS evaluation (`Faithfulness`, `Answer Relevance`, `Context Precision`). |
+| `GET` | `/evaluate/status/{job_id}` | Polls evaluation job status. |
+| `GET` | `/documents` | Lists indexed documents from SQLite. |
+| `DELETE` | `/documents/{doc_id}` | Deletes a document and all associated chunks/vectors. |
+| `GET` | `/debug/query?q=...` | Returns raw hybrid RRF, cosine, and BM25 scores for diagnostics. |
 
 ---
 
-## ⚙️ Environment Variables
+## Testing & CI
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `NVIDIA_API_KEY` | *(required)* | NVIDIA Inference API key from [build.nvidia.com](https://build.nvidia.com) |
-| `NVIDIA_INVOKE_URL` | `https://integrate.api.nvidia.com/v1/chat/completions` | NVIDIA chat completions endpoint |
-| `GEMMA_MODEL` | `google/gemma-4-31b-it` | LLM model ID (e.g. `google/gemma-4-9b-it` for a lighter option) |
-| `EMBED_MODEL` | `nvidia/nv-embedqa-e5-v5` | Embedding model ID (1024-dimensional vectors) |
-| `PINECONE_API_KEY` | *(required)* | Pinecone API key from [app.pinecone.io](https://app.pinecone.io) |
-| `PINECONE_INDEX` | `legal-docs` | Pinecone index name (lowercase, hyphens allowed, no underscores) |
-| `CHUNK_SIZE` | `500` | Max characters per document chunk |
-| `CHUNK_OVERLAP` | `50` | Overlap characters between adjacent chunks |
-| `TOP_K_RESULTS` | `5` | Number of Pinecone matches to retrieve per query |
-| `MIN_SIMILARITY_SCORE` | `0.20` | Cosine score floor; results below this are filtered (with top-3 fallback) |
+```bash
+cd backend-rs
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
 
 ---
 
-## ⚖️ RAGAS Evaluation Deep Dive
-
-The `/evaluate` endpoint runs three independent LLM-as-judge prompts **concurrently** via `asyncio.gather` against Gemma 4 (temperature `0.01` for deterministic, reproducible scores):
-
-1. **Faithfulness** — *Checks for Hallucinations.* Does the final answer contain claims NOT present in the retrieved Pinecone chunks? Score 1.0 = fully grounded.
-2. **Answer Relevance** — *Checks for Evasion.* Does the answer directly address the user's prompt without going off-topic? Score 1.0 = completely on-topic.
-3. **Context Precision** — *Checks Retrieval Quality.* What fraction of the retrieved Pinecone chunks were actually useful in formulating the answer? Score 1.0 = all chunks relevant.
-
-**Overall Score** = Harmonic mean of all three (penalizes any single weak dimension).
-
-Each judge call includes exponential backoff retry logic (up to 3 attempts) to handle transient NVIDIA API timeouts.
+## Current Scope & Roadmap
+- Designed today as a **single-user local workstation tool** (no multi-tenant auth, client/matter workspaces, or side-by-side PDF bounding-box highlighting yet).
+- Planned next steps: client/matter workspace isolation, defined-term & cross-reference resolution (`"Subject to Section X"`), and batch contract CSV extraction.
 
 ---
 
-## 🚢 Deployment
-
-See [DEPLOYMENT.md](./DEPLOYMENT.md) for step-by-step instructions to deploy BarPal.ai on **Render's free tier** using the included `render.yaml` blueprint.
-
-**TL;DR for Render:**
-1. Push to GitHub
-2. Connect repo in the Render dashboard → New Blueprint
-3. Set `NVIDIA_API_KEY` and `PINECONE_API_KEY` as environment variables
-4. Deploy — app will be live at `https://barpal-ai.onrender.com`
-
----
-
-*Disclaimer: BarPal.ai is designed as a technical demonstration of advanced RAG concepts and is not a substitute for professional legal counsel. Always consult a qualified attorney for legal decisions.*
+*Disclaimer: BarPal.ai provides informational document analysis only and is not a substitute for professional legal counsel.*

@@ -1,26 +1,19 @@
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-.Python
-*.egg-info/
-dist/
-build/
+# Rust
+backend-rs/target/
+**/*.rs.bk
 
-# Virtual environment
-venv/
-.venv/
-env/
+# Local BarPal SQLite DB & data
+.barpal/
+*.db
+*.db-shm
+*.db-wal
 
 # Environment / secrets
 .env
 
-# ChromaDB local vector store
-backend/chroma_db/
-
-# macOS
+# macOS & local tools
 .DS_Store
+.agents/
 
 # IDE
 .vscode/
